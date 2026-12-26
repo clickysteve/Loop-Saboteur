@@ -132,8 +132,8 @@ namespace factory
 
     // -------------------------------------------------------------------------
     //  Setups. One character per step: A to H plays that Act, '.' lets the loop
-    //  through, '|' and spaces are ignored. An Act with a long Division has to
-    //  sit on a step that Division lands on.
+    //  through, '|' and spaces are ignored. Blank steps after an Act are filled
+    //  so its slice is held for its whole Division.
     // -------------------------------------------------------------------------
     struct StepTweak { int step; int ratchet; int ratio; };   // step counts from 0; 0 = leave alone
     enum Ratio { always = 0, every2nd = 1 };                  // positions in kRatioTable
@@ -203,7 +203,7 @@ namespace factory
          -1.5f,   // Originals / Snare Roll
           6.0f,   // Originals / Pad Stabber
          -5.0f,   // Originals / Satan's Organ
-         -1.0f,   // Originals / aye, but gently
+         -0.5f,   // Originals / aye, but gently
          -4.0f,   // Originals / Roll Down
           0.0f,   // Originals / Cage 4'33"
          -2.0f,   // Originals / A Little Crispy
@@ -211,11 +211,11 @@ namespace factory
           1.0f,   // Originals / Seek Out Space
           1.0f,   // Originals / Cup Fungus
          -5.0f,   // Originals / Pattern Gap Handler
-         -3.0f,   // Originals / Loopbreaker
+          2.0f,   // Originals / Loopbreaker
          -2.5f,   // Chops / Clean Cuts
           0.0f,   // Chops / Beat Swap
           0.0f,   // Chops / Last Bar Again
-          0.0f,   // Chops / Wrong Order
+         -0.5f,   // Chops / Wrong Order
          -3.5f,   // Chops / Kick Keeper
          -0.5f,   // Chops / Hat Trick
           0.0f,   // Chops / Bassline Burglar
@@ -226,13 +226,13 @@ namespace factory
          -2.0f,   // Rolls / Triplet Trouble
           3.5f,   // Rolls / Ramp It
           4.0f,   // Rolls / Dropped Marble
-          3.5f,   // Rolls / Climbing Frame
-          4.5f,   // Rolls / Down the Stairs
+          4.0f,   // Rolls / Climbing Frame
+          3.5f,   // Rolls / Down the Stairs
           5.5f,   // Rolls / Buzz Cut
          -1.0f,   // Drops / Power Cut
           1.0f,   // Drops / Deck Stop
          -1.0f,   // Drops / Slam the Brakes
-          0.0f,   // Drops / Lift Shaft
+          0.5f,   // Drops / Lift Shaft
           1.0f,   // Drops / Lift Off
           0.0f,   // Reverse / Backwash
           0.0f,   // Reverse / Every Other Way
@@ -242,7 +242,7 @@ namespace factory
          -2.5f,   // Pitch / Basement Tape
          -0.5f,   // Pitch / Helium
           0.5f,   // Pitch / Chord Thief
-          0.5f,   // Pitch / Arpeggi-hater
+          0.0f,   // Pitch / Arpeggi-hater
           2.5f,   // Pitch / Evil Twin
           4.5f,   // Space / Halo
           3.5f,   // Space / Cathedral Job
@@ -262,7 +262,7 @@ namespace factory
           6.0f,   // Lo-fi / Shortwave
           2.5f,   // Lo-fi / Tracking Error
          -0.5f,   // Movement / Slow Burn
-         -1.5f,   // Movement / Loose Cannon
+         -2.5f,   // Movement / Loose Cannon
           0.0f,   // Movement / Wah Are You Doing
           0.5f,   // Movement / Breathing Room
          -2.0f,   // Movement / Dice Roll

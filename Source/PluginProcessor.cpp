@@ -861,7 +861,7 @@ namespace
 
     using LSP = LoopSaboteurProcessor;
     struct FloatField { int slot; float LSP::ShapingParams::* field; float lo, hi, modLo, modHi; };
-    struct IntField   { int slot; int   LSP::ShapingParams::* field; int lo, hi; };
+    struct IntField   { int slot; int   LSP::ShapingParams::* field; int lo, hi, last; };   // last = top choice on the knob
 
     static constexpr FloatField kFloatFields[] = {
         { lockSlot (LSP::kParamPitch),     &LSP::ShapingParams::pitchSt,       -24.0f, 24.0f, -48.0f, 48.0f },
@@ -889,13 +889,18 @@ namespace
         { lockSlot (LSP::kParamGlobalMix), &LSP::ShapingParams::globalMix,       0.0f, 1.0f,    0.0f, 1.0f },
     };
     static constexpr IntField kIntFields[] = {
-        { lockSlot (LSP::kParamDivision),  &LSP::ShapingParams::divisionIdx,  0, 16 },
-        { lockSlot (LSP::kParamLookback),  &LSP::ShapingParams::lookbackIdx,  0, 16 },
-        { lockSlot (LSP::kParamRate),      &LSP::ShapingParams::rateIdx,      0, 8 },
-        { lockSlot (LSP::kParamJudder),    &LSP::ShapingParams::judderCount,  1, LSP::kMaxJudder },
-        { lockSlot (LSP::kParamJudderDiv), &LSP::ShapingParams::judderDivIdx, 0, 16 },
+        { lockSlot (LSP::kParamDivision),  &LSP::ShapingParams::divisionIdx,  0, 16, 9 },
+        { lockSlot (LSP::kParamLookback),  &LSP::ShapingParams::lookbackIdx,  0, 16, 9 },
+        { lockSlot (LSP::kParamRate),      &LSP::ShapingParams::rateIdx,      0, 8, 5 },
+        { lockSlot (LSP::kParamJudder),    &LSP::ShapingParams::judderCount,  1, LSP::kMaxJudder, LSP::kMaxJudder },
+        { lockSlot (LSP::kParamJudderDiv), &LSP::ShapingParams::judderDivIdx, 0, 16, 11 },
     };
     static constexpr int kChanceSlot    = lockSlot (LSP::kParamChance);
+    static constexpr int kDivisionSlot  = lockSlot (LSP::kParamDivision);
+    static constexpr int kPitchSlot     = lockSlot (LSP::kParamPitch);
+    static constexpr int kSlideSlot     = lockSlot (LSP::kParamSlide);
+    static constexpr int kLastDivision  = 9;
+    static constexpr float kPitchModSt  = 12.0f;   // full MOD depth on PITCH and SLIDE
 }
 
 void LoopSaboteurProcessor::getRatioNM (int ratioIdx, int& n, int& m) noexcept
@@ -2503,6 +2508,19 @@ void LoopSaboteurProcessor::applySetup (int idx)
         ++step;
     }
     setSeqLength (step);
+
+    // A blank step stops the slice before it, so hold longer Acts for their
+    // whole Division (or until the next Act).
+    for (int i = 0; i < step; ++i)
+    {
+        const int act = getStepScene (i);
+        if (act < 0) continue;
+        const int hold = (int) std::ceil (divisionIndexToQuarters (scenes[act].divisionIdx.load()) / 0.25 - 1.0e-6);
+        int last = i;
+        while (last + 1 < juce::jmin (step, i + hold) && getStepScene (last + 1) < 0)
+            setStepScene (++last, act);
+        i = last;
+    }
     for (const auto& t : setup.tweaks)
     {
         if (t.ratchet > 1) setStepRatchet (t.step, t.ratchet);
@@ -4103,8 +4121,26 @@ void LoopSaboteurProcessor::applyStepLocks (ShapingParams& p, int stepIdx) const
     // lock edit UI but it's applied at the decision site, not here.
 }
 
+// Adds the MODs to a set of parameters. Engine 1 calls this before the step's
+// locks, so a lock wins. Engine 2 calls it after, so a MOD moves around the lock.
 void LoopSaboteurProcessor::applyModOffsets (ShapingParams& p) const noexcept
 {
+    if (engineV2)
+    {
+        for (const auto& f : kFloatFields)
+        {
+            const float scale = (f.slot == kPitchSlot || f.slot == kSlideSlot) ? kPitchModSt : 1.0f;
+            if (lfoModOffset[f.slot] != 0.0f)
+                p.*(f.field) = juce::jlimit (f.modLo, f.modHi, p.*(f.field) + scale * lfoModOffset[f.slot]);
+        }
+        for (const auto& f : kIntFields)
+            if (lfoModOffset[f.slot] != 0.0f)
+                p.*(f.field) = juce::jlimit (f.lo, f.last, p.*(f.field)
+                                             + (int) std::round (lfoModOffset[f.slot] * (float) (f.last - f.lo)));
+        p.pitchSt = quantiseToScale (p.pitchSt);
+        return;
+    }
+
     for (const auto& f : kFloatFields)
         if (lfoModOffset[f.slot] != 0.0f)
             p.*(f.field) = juce::jlimit (f.modLo, f.modHi, p.*(f.field) + lfoModOffset[f.slot]);
@@ -4232,7 +4268,7 @@ LoopSaboteurProcessor::ShapingParams LoopSaboteurProcessor::paramsFromKnobs() co
         }
     }
 
-    applyModOffsets (p);
+    if (! engineV2) applyModOffsets (p);
     return p;
 }
 
@@ -4308,7 +4344,7 @@ LoopSaboteurProcessor::ShapingParams LoopSaboteurProcessor::paramsFromScene (int
     p.fxOnDryFold    = s.fxOnDryFold   .load();
     p.ringModQuant   = s.ringModQuant  .load();
 
-    applyModOffsets (p);
+    if (! engineV2) applyModOffsets (p);
     return p;
 }
 
@@ -4426,8 +4462,18 @@ void LoopSaboteurProcessor::fireVoice (const ShapingParams& params, double sampl
             reversed = reverseChance > 0.01f && ((fireCounter & 1) != 0);
             break;
     }
-    if (forceReverse >= 0)
-        reversed = forceReverse != 0;   // ratchet hits repeat the first one
+    bool bounce = false;
+    if (engineV2 && (params.reverseMode == kReversePalindrome || params.reverseMode == kReversePingPong))
+    {
+        // There and back inside the slice. REVERSE is how often it happens.
+        reversed = false;
+        bounce   = rng.nextFloat() < reverseChance;
+    }
+    if (forceReverse >= 0)              // ratchet hits repeat the first one
+    {
+        reversed = forceReverse == 1;
+        bounce   = forceReverse == 2;
+    }
     fireCounter++;
 
     // Rate magnitude = pitch semitones × rate multiplier. Signed rate
@@ -4458,8 +4504,9 @@ void LoopSaboteurProcessor::fireVoice (const ShapingParams& params, double sampl
         const double safety = 4.0;
         if (slicePosOverride < 0.0)
         {
+            const double topRate = pitchRate * juce::jmax (1.0, semitonesToRate (slideSt));
             const double need = reversed ? safety
-                : juce::jmax (safety, (pitchRate - (frozenNow ? 0.0 : 1.0)) * subOutputSamples + safety);
+                : juce::jmax (safety, (topRate - (frozenNow ? 0.0 : 1.0)) * subOutputSamples + safety);
             const double oldest = (double) circularBufferSize - sampleRate * 0.5 - divisionSamples;
 
             double age = adjustedLookback;
@@ -4478,7 +4525,8 @@ void LoopSaboteurProcessor::fireVoice (const ShapingParams& params, double sampl
         {
             const double available = wrapSamplePos ((double) writePos - sliceStartPos) - safety;
             retrigStartPos = wrapSamplePos (sliceStartPos + juce::jlimit (0.0, juce::jmax (0.0, available),
-                                                                         std::round (sourceSpanSamples)));
+                                                                         std::round (sourceSpanSamples
+                                                                             * (judderCount > 1 ? 1.0 : 0.5 + 0.5 * semitonesToRate (slideSt)))));
         }
 
         voice.judderXfadeRemaining = 0;
@@ -4495,6 +4543,10 @@ void LoopSaboteurProcessor::fireVoice (const ShapingParams& params, double sampl
     voice.retrigStartPos  = retrigStartPos;
     voice.rate            = signedRate;
     voice.slideFactor     = semitonesToRate (slideSt);   // slide magnifies rate magnitude
+    voice.baseRate        = pitchRate;
+    voice.direction       = reversed ? -1.0 : 1.0;
+    voice.slideSt         = slideSt;
+    voice.judderHits      = judderCount;
 
     if (judderCount > 1)
     {
@@ -4509,16 +4561,18 @@ void LoopSaboteurProcessor::fireVoice (const ShapingParams& params, double sampl
         voice.totalSamples          = voice.samplesRemaining;
 
         // v0.5.0 — Judder shape: adjust first interval for non-even modes
-        if (params.judderShape == 1)  // Accelerating — first interval longest
+        // Classic takes it from the slice before, as it always has.
+        const int firstShape = engineV2 ? params.judderShape : voice.voiceJudderShape;
+        if (firstShape == 1)  // Accelerating — first interval longest
         {
             // Scale first interval to ~1.8x, subsequent get shorter
             voice.judderCountdown = (int) (judderDivSamples * 1.8f);
         }
-        else if (params.judderShape == 2)  // Decelerating — first interval shortest
+        else if (firstShape == 2)  // Decelerating — first interval shortest
         {
             voice.judderCountdown = (int) (judderDivSamples * 0.4f);
         }
-        else if (params.judderShape == 3)  // Random — jittered first interval
+        else if (firstShape == 3)  // Random — jittered first interval
         {
             const float jitter = 0.5f + rng.nextFloat();  // 0.5x to 1.5x
             voice.judderCountdown = (int) (judderDivSamples * jitter);
@@ -4533,6 +4587,16 @@ void LoopSaboteurProcessor::fireVoice (const ShapingParams& params, double sampl
         voice.samplesRemaining      = divisionSamples;
         voice.totalSamples          = voice.samplesRemaining;
     }
+
+    voice.turnInterval = 0;
+    voice.pingPong     = bounce && params.reverseMode == kReversePingPong;
+    if (bounce)
+    {
+        if (! voice.pingPong)            voice.turnInterval = (judderCount > 1 ? voice.judderCountdown : voice.samplesRemaining) / 2;
+        else if (judderCount <= 1)       voice.turnInterval = juce::jmin (judderDivSamples, voice.samplesRemaining / 2);
+    }
+    voice.palindrome    = bounce && ! voice.pingPong;
+    voice.turnCountdown = voice.turnInterval;
 
     voice.crushState.reset();
 
@@ -4830,6 +4894,24 @@ void LoopSaboteurProcessor::applyCrunch (float& l, float& r, float bitAmount, fl
 //  Advances all 32 MODs by `numElapsed` samples and works out the offsets of
 //  the playing Act.
 // ----------------------------------------------------------------------------
+// Whether a step with a ratio or condition plays on this visit. Called once per
+// visit, by engine 2.
+bool LoopSaboteurProcessor::evaluateRatio (int step, int ratioIdx, int seqLen) noexcept
+{
+    int n = 0, m = 0;
+    getRatioNM (ratioIdx, n, m);
+    if (n > 0 && m > 0)     return (int) (ratioPatternPlayCount % m) == n - 1;
+    if (n == -10 && m > 0)  return rng.nextFloat() < (float) m * 0.01f;
+    if (n == -1 || n == -2) return stepLastFireResult[(step - 1 + seqLen) % seqLen] == (n == -1);
+    if (n == -3)
+    {
+        const bool first = ! onceStepFired[step];
+        onceStepFired[step] = true;
+        return first;
+    }
+    return true;
+}
+
 void LoopSaboteurProcessor::tickLfos (int numElapsed, double samplePpq, bool isPlaying, int activeActForLfo) noexcept
 {
 // v0.30 — LFO modulation engine. Advance phase using PPQ and
@@ -5064,11 +5146,28 @@ void LoopSaboteurProcessor::tickLfos (int numElapsed, double samplePpq, bool isP
                 && target >= 0 && target < kNumLockableParams
                 && std::abs (effDepth) >= 0.0001f)
             {
-                lfoModOffset[target] += val * effDepth;
+                float amount = val * effDepth;
+                // PITCH moves in whole semitones, unless the MOD is too shallow
+                // to reach one (then it is a detune).
+                if (engineV2 && target == kPitchSlot && std::abs (effDepth) * kPitchModSt >= 1.0f)
+                    amount = std::round (amount * kPitchModSt) / kPitchModSt;
+                lfoModOffset[target] += amount;
             }
         }
     }
 }
+}
+
+// SLIDE curve: how far through the bend, 0..1 in and out.
+static float slideShape (int curve, float x) noexcept
+{
+    switch (curve)
+    {
+        case kSlideExponential: return x * x;
+        case kSlideLog:         return 1.0f - (1.0f - x) * (1.0f - x);
+        case kSlideSCurve:      return x < 0.5f ? 2.0f * x * x : 1.0f - 2.0f * (1.0f - x) * (1.0f - x);
+        default:                return x;
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -6075,6 +6174,24 @@ void LoopSaboteurProcessor::renderVoice (PlaybackVoice& voice, const GfxFlags& g
 
         voice.crushState.sampleCounter++;
 
+        if (engineV2)
+        {
+            if (voice.turnInterval > 0 && --voice.turnCountdown <= 0)
+            {
+                voice.direction     = -voice.direction;
+                voice.turnCountdown = voice.pingPong ? voice.turnInterval : 0;
+                if (! voice.pingPong) voice.turnInterval = 0;   // a palindrome turns once per hit
+                turnAround (voice, false);
+            }
+            // One long slice bends smoothly. Judder hits step instead, below.
+            if (voice.judderHits <= 1 && voice.slideSt != 0.0f && (voice.samplesRemaining & 7) == 0)
+            {
+                const float x = 1.0f - (float) voice.samplesRemaining / (float) juce::jmax (1, voice.totalSamples);
+                voice.rate = voice.direction * voice.baseRate
+                             * semitonesToRate (voice.slideSt * slideShape (voice.voiceSlideCurve, x));
+            }
+        }
+
         // Judder: when the countdown hits zero, jump back to the
         // slice start, apply the per-judder Slide, and refill.
         // v0.43 — crossfade: save old readPos/rate so we can blend
@@ -6083,11 +6200,23 @@ void LoopSaboteurProcessor::renderVoice (PlaybackVoice& voice, const GfxFlags& g
         {
             if (--voice.judderCountdown <= 0)
             {
+                if (engineV2)
+                {
+                    if (voice.pingPong)               voice.direction = -voice.direction;
+                    else if (voice.palindrome) voice.direction = 1.0;
+                    turnAround (voice, ! voice.pingPong);
+
+                    const int   hit = voice.judderHits - voice.juddersRemaining;   // 1 = second hit
+                    const float x   = (float) hit / (float) juce::jmax (1, voice.judderHits - 1);
+                    voice.rate = voice.direction * voice.baseRate
+                                 * semitonesToRate (voice.slideSt * slideShape (voice.voiceSlideCurve, x));
+                }
+                else
+                {
                 voice.judderOldReadPos     = voice.readPos;
                 voice.judderOldRate        = voice.rate;
                 voice.judderOldGain        = voice.currentGain;
-                voice.judderXfadeRemaining = engineV2 ? voice.fadeSamples
-                                                          : PlaybackVoice::kJudderXfadeSamples;
+                voice.judderXfadeRemaining = PlaybackVoice::kJudderXfadeSamples;
 
                 voice.readPos         = voice.retrigStartPos;
 
@@ -6132,6 +6261,7 @@ void LoopSaboteurProcessor::renderVoice (PlaybackVoice& voice, const GfxFlags& g
                     // Single judder, apply full slide
                     voice.rate *= voice.slideFactor;
                 }
+                }
 
                 voice.currentGain    *= voice.decayPerJudder;
                 voice.gateEnvelope    = 1.0f;  // v0.22 — LPG re-ping on each judder hit
@@ -6167,6 +6297,8 @@ void LoopSaboteurProcessor::renderVoice (PlaybackVoice& voice, const GfxFlags& g
                     }
                 }
                 voice.juddersRemaining--;
+                if (voice.palindrome)
+                    voice.turnInterval = voice.turnCountdown = juce::jmax (1, voice.judderCountdown / 2);
             }
         }
 
@@ -6252,6 +6384,19 @@ void LoopSaboteurProcessor::renderVoice (PlaybackVoice& voice, const GfxFlags& g
 
     outL = sliceL;
     outR = sliceR;
+}
+
+// Changes direction, or jumps back to the start of the slice, over a short
+// crossfade. The caller sets the new direction first.
+void LoopSaboteurProcessor::turnAround (PlaybackVoice& v, bool jumpToStart) noexcept
+{
+    v.judderOldReadPos     = v.readPos;
+    v.judderOldRate        = v.rate;
+    v.judderOldGain        = v.currentGain;
+    v.judderXfadeRemaining = v.voiceStretch > 0.0001f && ! jumpToStart ? 0 : v.fadeSamples;
+    if (jumpToStart)
+        v.readPos = v.retrigStartPos;
+    v.rate = std::copysign (v.rate, v.direction);
 }
 
 void LoopSaboteurProcessor::releaseVoice() noexcept
@@ -6364,6 +6509,7 @@ void LoopSaboteurProcessor::updateGlobalFx (const GfxFlags& flags, int act, int 
 
     g.p = act >= 0 ? paramsFromScene (act) : paramsForSelected();
     if (step >= 0) applyStepLocks (g.p, step);
+    applyModOffsets (g.p);
 
     const float k = fresh ? 1.0f : 0.35f;
     g.drive += k * (g.p.drive   - g.drive);
@@ -6682,6 +6828,24 @@ void LoopSaboteurProcessor::processBlock (juce::AudioBuffer<float>& buffer,
         resolveGfxFlags (selectedScene.load());
     bool anyGlobalFx = gfx.any();
 
+    // How late every other step lands, as a fraction of a step.
+    auto swingAmount = [this]
+    {
+        return (double) juce::jlimit (0.0f, 0.5f, ((pSwing ? pSwing->load() : 0.5f) - 0.5f) * 2.0f);
+    };
+    // The Division a step asks for, before MODs. step -1 ignores locks.
+    auto divisionBase = [this, divisionIdx] (int act, int step)
+    {
+        if (step >= 0)
+        {
+            const float lock = stepParamLock[step * kNumLockableParams + kDivisionSlot].load();
+            if (! std::isnan (lock)) return juce::jlimit (0, kLastDivision, (int) std::round (lock));
+        }
+        if (act < 0 && actSyncPending.load()) act = selectedScene.load();
+        return act >= 0 ? scenes[act].divisionIdx.load() : divisionIdx;
+    };
+    auto divisionMod = [this] { return (int) std::round (lfoModOffset[kDivisionSlot] * (float) kLastDivision); };
+
     // --- sample loop ----------------------------------------------------
     for (int i = 0; i < numSamples; ++i)
     {
@@ -6718,6 +6882,17 @@ void LoopSaboteurProcessor::processBlock (juce::AudioBuffer<float>& buffer,
         if (isPlaying)
         {
             samplePpq = ppqStart + (double) i * quartersPerSample;
+            // A hair early, so rounding never puts a beat one sample late.
+            if (engineV2) samplePpq += 1.0e-7;
+            // Hosts round the position they report, so a block can start a hair
+            // before the last one ended. That is not a jump.
+            if (engineV2 && samplePpq < lastPpq && lastPpq - samplePpq < 0.02)
+                samplePpq = lastPpq;
+            if (engineV2 && ! seqEnabled)
+            {
+                seqRun.key = -1;
+                lastWrappedStep = -1;
+            }
             if (seqEnabled)
             {
                 // v0.44 — origin-latched step pointer. On the first
@@ -6731,7 +6906,7 @@ void LoopSaboteurProcessor::processBlock (juce::AudioBuffer<float>& buffer,
                 // a different sequencer position each time because the
                 // origin was captured on the very first play and never
                 // updated.
-                const bool loopRestart = (lastPpq >= 0.0 && samplePpq < lastPpq - seqStepQ);
+                const bool loopRestart = (lastPpq >= 0.0 && samplePpq < lastPpq - (engineV2 ? 0.0 : seqStepQ));
                 if (! seqOriginSet || loopRestart)
                 {
                     seqOriginStep = (long long) std::floor (samplePpq / seqStepQ);
@@ -6740,13 +6915,25 @@ void LoopSaboteurProcessor::processBlock (juce::AudioBuffer<float>& buffer,
                     // same as a transport play-start.
                     lastWrappedStep = -1;
                     lastPpq = -1.0;
-                    ratioPatternPlayCount = 0;
                     lastSeqStepAbsForRatio = -1;
                     lastExpectedStep = 0;
+                    seqRun.key    = -1;
+                    seqFreshStart = true;
+                    if (engineV2 && loopRestart)
+                    {
+                        // The DAW looped: that is the next play of the pattern,
+                        // not a new start, so 1:2 and ONCE keep counting.
+                        ++ratioPatternPlayCount;
+                        ratioLastSeenSeqStep = -1;
+                    }
+                    else
+                    {
+                    ratioPatternPlayCount = 0;
                     for (int s = 0; s < kMaxSteps; ++s)
                     {
                         stepLastFireResult[s] = false;
                         onceStepFired[s]      = false;
+                    }
                     }
                 }
                 curSeqStepAbs = (long long) std::floor (samplePpq / seqStepQ) - seqOriginStep;
@@ -6855,7 +7042,55 @@ void LoopSaboteurProcessor::processBlock (juce::AudioBuffer<float>& buffer,
                     const bool stepBlank  = ! (hasScene || hasLocks || hasRatchet
                                                 || hasFreeze || hasRatio);
 
-                    if (stepMuted)
+                    if (engineV2)
+                    {
+                        const int ratio = punchIn ? 0 : stepRatio[wrappedStep].load();
+                        stepAllowed = ratio <= 0 || evaluateRatio (wrappedStep, ratio, seqLen);
+                        if (ratio > 0) stepLastFireResult[wrappedStep] = stepAllowed;
+
+                        const int  key     = stepBlank && ! punchIn ? -1
+                                             : activeSceneForFire + 1 + (punchIn ? 1000 : 0) + (stepMuted ? 100 : 0);
+                        const bool ownSettings = ! punchIn && (hasLocks || hasRatchet || hasRatio);
+                        const int  base    = divisionBase (activeSceneForFire, punchIn ? -1 : wrappedStep);
+
+                        // A mute whose condition did not come up, or a step that
+                        // sits this visit out in the middle of its own Act: leave
+                        // what is playing alone and add nothing.
+                        seqStepHeld = ! stepAllowed && ! seqFreshStart && (stepMuted || key == seqRun.key);
+
+                        bool startsRun = false;
+                        if (! seqStepHeld)
+                        {
+                            if (stepMuted)
+                            {
+                                releaseVoice();
+                                pendingRatchet.remaining = 0;
+                            }
+                            else if (key < 0 && pendingRatchet.remaining <= 0)
+                                releaseVoice();
+
+                            startsRun = key >= 0 && (key != seqRun.key || ownSettings || base != seqRun.base || seqFreshStart);
+                            if (startsRun)
+                            {
+                                const double start = (double) (seqOriginStep + curSeqStepAbs) * seqStepQ;
+                                const bool   odd   = ((seqOriginStep + curSeqStepAbs) & 1) != 0;
+                                seqRun.changed = key != seqRun.key;
+                                seqRun.base    = base;
+                                seqRun.mod     = 0;
+                                seqRun.anchor  = seqRun.nominal = start;
+                                seqRun.delay   = odd ? swingAmount() * seqStepQ : 0.0;
+                                seqRun.next    = seqFreshStart ? samplePpq : start + seqRun.delay;
+                            }
+                            else if (ratio <= 0)
+                                stepLastFireResult[wrappedStep] = key >= 0 && seqRun.lastFired;
+                            seqRun.key = key;
+                        }
+                        if (! startsRun)
+                            fireLfoTriggers (activeSceneForFire >= 0 ? activeSceneForFire
+                                                                     : juce::jmax (0, selectedScene.load()), kEventAllStep);
+                        seqFreshStart = false;
+                    }
+                    else if (stepMuted)
                     {
                         // v0.44 — muted steps are hard kills: silence
                         // the voice AND cancel any in-flight ratchet.
@@ -6969,6 +7204,14 @@ void LoopSaboteurProcessor::processBlock (juce::AudioBuffer<float>& buffer,
             if (seqEnabled && activeSceneForFire >= 0)
                 fireQ = divisionIndexToQuarters (scenes[activeSceneForFire].divisionIdx.load());
 
+            // Engine 2: a MOD on DIVISION picks the length of each slice as it
+            // starts, and the next slice follows straight on.
+            if (engineV2 && ! seqEnabled)
+            {
+                if (lfoModOffset[kDivisionSlot] == 0.0f) freeDivMod = 0;
+                fireQ = divisionIndexToQuarters (juce::jlimit (0, kLastDivision, divisionBase (-1, -1) + freeDivMod));
+            }
+
             if (lastPpq < 0.0)
             {
                 // First-sample init after a play start. Put lastPpq one
@@ -7000,6 +7243,77 @@ void LoopSaboteurProcessor::processBlock (juce::AudioBuffer<float>& buffer,
 
             const long long prevFireStep = swungStep (lastPpq);
             const long long curFireStep  = swungStep (samplePpq);
+            bool   fireNow     = curFireStep > prevFireStep;
+            double fireLengthQ = 0.0;      // 0 = one whole Division
+            int    fireDivIdx  = -1;       // -1 = whatever the parameters say
+
+            // MODs normally tick every few samples. Catch up first, so a slice
+            // on the beat sees the MOD's value on the beat.
+            auto tickNow = [&]
+            {
+                if (lfoSamplesPending <= 0) return;
+                tickLfos (lfoSamplesPending, samplePpq, true, lfoLastAct);
+                lfoSamplesPending = 0;
+            };
+            if (! engineV2 && fireNow) tickNow();
+
+            if (engineV2 && (seqEnabled ? seqRun.key >= 0 : fireNow))
+            {
+                if (! seqEnabled)
+                {
+                    tickNow();
+                    freeDivMod = divisionMod();
+                    fireDivIdx = juce::jlimit (0, kLastDivision, divisionBase (-1, -1) + freeDivMod);
+                    const double q    = divisionIndexToQuarters (fireDivIdx);
+                    const double left = q - std::fmod (juce::jmax (0.0, samplePpq) + 1.0e-6, q);
+                    if (freeDivMod != 0 && left < q * 0.98) fireLengthQ = left;
+                }
+                else
+                {
+                    auto& run = seqRun;
+                    const int base = divisionBase (activeSceneForFire, punchIn ? -1 : wrappedStep);
+                    auto swung = [&] (double at, double q)
+                    {
+                        const double perStep = seqStepQ / q;
+                        if (perStep < 0.999 || std::abs (perStep - std::round (perStep)) > 1.0e-6)
+                            return at + run.delay;
+                        return at + ((((long long) std::llround (at / q)) & 1) != 0 ? swingAmount() * q : 0.0);
+                    };
+                    auto after = [&] (double from, double q)
+                    {
+                        return run.anchor + (std::floor ((from - run.anchor) / q + 1.0e-6) + 1.0) * q;
+                    };
+
+                    // The knob moved, or the MOD was taken off, while waiting.
+                    if (samplePpq < run.next && run.nominal > run.anchor
+                        && (base != run.base || (run.mod != 0 && lfoModOffset[kDivisionSlot] == 0.0f)))
+                    {
+                        const double q = divisionIndexToQuarters (base);
+                        run.base = base; run.mod = 0;
+                        run.nominal = after (samplePpq, q);
+                        run.next    = swung (run.nominal, q);
+                    }
+
+                    fireNow = samplePpq >= run.next;
+                    if (fireNow)
+                    {
+                        tickNow();
+                        run.base   = base;
+                        run.mod    = divisionMod();
+                        fireDivIdx = juce::jlimit (0, kLastDivision, base + run.mod);
+                        const double q    = divisionIndexToQuarters (fireDivIdx);
+                        const double from = samplePpq - run.nominal > q ? samplePpq : run.nominal;
+                        // A ratcheted step is filled by its ratchet.
+                        const bool ratcheted = ! punchIn && stepRatchet[wrappedStep].load() > 1;
+                        const double to = ratcheted ? (double) (seqOriginStep + curSeqStepAbs + 1) * seqStepQ
+                                                    : after (from, q);
+                        if (to - from < q * 0.98) fireLengthQ = to - from;
+                        run.nominal = to;
+                        run.next    = ratcheted ? to : swung (to, q);
+                        if (seqStepHeld) fireNow = false;
+                    }
+                }
+            }
 
             // v0.34 — work out which Act owns the envelopes for any
             // trigger event in this sample. Hoisted here (out of the
@@ -7013,7 +7327,7 @@ void LoopSaboteurProcessor::processBlock (juce::AudioBuffer<float>& buffer,
                 return a;
             };
 
-            if (curFireStep > prevFireStep)
+            if (fireNow)
             {
                 // v0.30 — debug: fire timing accuracy. Since we process
                 // per-sample, the fire always lands within one sample of
@@ -7152,6 +7466,11 @@ void LoopSaboteurProcessor::processBlock (juce::AudioBuffer<float>& buffer,
                             params.stereo      = 0.0f;
                         }
                         applyStepLocks (params, wrappedStep);
+                        if (engineV2)
+                        {
+                            if (! scenelessRatchet) applyModOffsets (params);
+                            if (fireDivIdx >= 0)    params.divisionIdx = fireDivIdx;
+                        }
 
                         // Decide whether this visit fires. Two paths:
                         //   * Ratio lock (>0): A:B trig condition
@@ -7174,7 +7493,9 @@ void LoopSaboteurProcessor::processBlock (juce::AudioBuffer<float>& buffer,
                         // fires when Division < Step Rate.
                         // (shouldFire declared above, outside this block.)
                         const int ratioIdx = stepRatio[wrappedStep].load();
-                        if (ratioIdx > 0)
+                        if (ratioIdx > 0 && engineV2)
+                            shouldFire = stepAllowed;   // decided on arrival at the step
+                        else if (ratioIdx > 0)
                         {
                             int n = 0, m = 0;
                             getRatioNM (ratioIdx, n, m);
@@ -7249,7 +7570,16 @@ void LoopSaboteurProcessor::processBlock (juce::AudioBuffer<float>& buffer,
                                 if (! std::isnan (lock))
                                     rollChance = juce::jlimit (0.0f, 1.0f, lock);
                             }
+                            if (engineV2) rollChance += lfoModOffset[kChanceSlot];
                             shouldFire = (rng.nextFloat() < rollChance);
+                        }
+                        if (engineV2)
+                        {
+                            // Sitting this one out: stop what the last step left behind.
+                            if (! shouldFire && seqRun.changed && pendingRatchet.remaining <= 0)
+                                releaseVoice();
+                            seqRun.changed   = false;
+                            seqRun.lastFired = shouldFire;
                         }
 
                         // v0.38 — remember this step's decision so the
@@ -7273,7 +7603,7 @@ void LoopSaboteurProcessor::processBlock (juce::AudioBuffer<float>& buffer,
                             // the first fire to match the ratchet interval
                             // so all sub-hits are equal length.
                             const int ratchet = stepRatchet[wrappedStep].load();
-                            const double ratchetDurQ = (ratchet > 1) ? (seqStepQ / (double) ratchet) : 0.0;
+                            const double ratchetDurQ = (ratchet > 1) ? (seqStepQ / (double) ratchet) : fireLengthQ;
                             fireVoice (params, samplesPerQuarter, activeSceneForFire, ratchetDurQ);
                             // v0.34 — "Slice" envelope trigger. Every
                             // actual voice fire counts (including the
@@ -7302,7 +7632,7 @@ void LoopSaboteurProcessor::processBlock (juce::AudioBuffer<float>& buffer,
                                 // v0.44 — capture the slice position from the
                                 // first fire so sub-fires retrigger the same chop.
                                 pendingRatchet.sliceStartPos = engineV2 ? voice.sliceBasePos : voice.retrigStartPos;
-                                pendingRatchet.reversed      = engineV2 ? (voice.reversed ? 1 : 0) : -1;
+                                pendingRatchet.reversed      = engineV2 ? (voice.reversed ? 1 : (voice.pingPong || voice.palindrome) ? 2 : 0) : -1;
                                 pendingRatchet.hasSlicePos   = true;
                             }
                             else
@@ -7328,7 +7658,7 @@ void LoopSaboteurProcessor::processBlock (juce::AudioBuffer<float>& buffer,
                     // practice — the probability tells you whether
                     // or not the step mutes.
                     const bool hasRatioForMute = (wrappedStep >= 0) && stepRatio[wrappedStep].load() > 0;
-                    const bool muteApplies = stepMuted && (! hasRatioForMute || shouldFire);
+                    const bool muteApplies = ! engineV2 && stepMuted && (! hasRatioForMute || shouldFire);
                     if (muteApplies)
                     {
                         releaseVoice();
@@ -7346,18 +7676,22 @@ void LoopSaboteurProcessor::processBlock (juce::AudioBuffer<float>& buffer,
                     // simply never retrigger in freehand.
                     fireLfoTriggers (lfoActForTrigger(), kEventAllStep);
                     {
-                        const float freehandChance = punchIn ? scenes[activeSceneForFire].chance.load()
+                        float freehandChance = punchIn ? scenes[activeSceneForFire].chance.load()
                             : actSyncPending.load()  ? scenes[selectedScene.load()].chance.load()
                                                      : pChance->load();
+                        if (engineV2) freehandChance += lfoModOffset[kChanceSlot];
                         if (rng.nextFloat() < freehandChance)
                         {
                             // v0.41 — freehand fires inherit the currently-
                             // selected Act's engine character (paramsFromKnobs
                             // already reads it; pass the index for consistency).
-                            if (punchIn)
-                                fireVoice (paramsFromScene (activeSceneForFire), samplesPerQuarter, activeSceneForFire);
-                            else
-                                fireVoice (paramsForSelected(), samplesPerQuarter, selectedScene.load());
+                            ShapingParams params = punchIn ? paramsFromScene (activeSceneForFire) : paramsForSelected();
+                            if (engineV2)
+                            {
+                                applyModOffsets (params);
+                                if (fireDivIdx >= 0) params.divisionIdx = fireDivIdx;
+                            }
+                            fireVoice (params, samplesPerQuarter, punchIn ? activeSceneForFire : selectedScene.load(), fireLengthQ);
                             pendingRatchet.remaining = 0;
                             fireLfoTriggers (lfoActForTrigger(), kEventSlice);
                         }
@@ -7904,7 +8238,8 @@ void LoopSaboteurProcessor::processBlock (juce::AudioBuffer<float>& buffer,
             const bool cage = playingAct >= 0
                               && scenes[playingAct].cageSilence.load (std::memory_order_relaxed);
             const bool shouldMute = cage || (seqEnabled && wrappedStep >= 0 && ! punchIn
-                                             && stepMute[wrappedStep].load());
+                                             && stepMute[wrappedStep].load()
+                                             && (! engineV2 || stepAllowed));
             const float muteStep = engineV2 ? edgeStep : 1.0f / 32.0f;
             muteGateGain = juce::jlimit (0.0f, 1.0f, muteGateGain + (shouldMute ? -muteStep : muteStep));
             const float muteGain = engineV2 ? riseCurve (muteGateGain) : muteGateGain;

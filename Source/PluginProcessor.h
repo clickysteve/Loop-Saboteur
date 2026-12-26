@@ -1620,6 +1620,29 @@ private:
     // being stuck when the DAW loops a section (PPQ repeats identically).
     long long ratioPatternPlayCount = 0;
 
+    // Engine 2 sequencer. A "run" is a row of steps playing the same Act. Its
+    // Division grid counts from the step it starts on, so an Act longer than a
+    // step plays wherever it is placed.
+    struct SeqRun
+    {
+        int    key       = -1;      // which Act (and how); -1 = nothing playing
+        int    base      = 0;       // Division before MODs, to notice changes
+        int    mod       = 0;       // what the MODs added to it
+        double anchor    = 0.0;     // ppq the grid counts from
+        double nominal   = 0.0;     // next grid point before swing
+        double next      = 0.0;     // ... and after swing
+        double delay     = 0.0;     // swing for grids that do not divide the step
+        bool   changed   = false;   // the step before played something else
+        bool   lastFired = false;
+    };
+    SeqRun seqRun;
+    bool   seqFreshStart = true;    // transport started or looped: play at once
+    bool   seqStepHeld   = false;   // this step leaves whatever is playing alone
+    bool   stepAllowed   = true;    // this visit's ratio decision
+    int    freeDivMod    = 0;       // Division MOD in use when the sequencer is off
+    bool   evaluateRatio (int step, int ratioIdx, int seqLen) noexcept;
+
+
     // v0.38 — per-step bookkeeping for conditional-trigger kinds.
     //   stepLastFireResult[i] — remembered from the most recent visit
     //     to step i (this pass or the previous one if we haven't reached
@@ -1901,6 +1924,16 @@ private:
                                            // For forward slices this is the buffer-side oldest
                                            // sample; for reversed slices it's the end of the
                                            // source span so playback walks backward to the start.
+        // Engine 2: rate = direction * baseRate * slide so far.
+        double baseRate           = 1.0;
+        double direction          = 1.0;
+        float  slideSt            = 0.0f;
+        int    judderHits         = 1;
+        int    turnInterval       = 0;     // Palindrome and Ping-Pong: samples between turns, 0 = never
+        int    turnCountdown      = 0;
+        bool   palindrome         = false; // each hit plays forward, then backward
+        bool   pingPong           = false; // turn round on judder hits instead of jumping back
+
         double slideFactor        = 1.0;   // rate-magnitude multiplier applied on each sub-trigger
                                            // (slide preserves direction: negative rate stays negative)
         int    judderIntervalSamples = 0;  // output-sample span between sub-triggers
@@ -2137,6 +2170,7 @@ private:
         CrushState crush;
     };
     GlobalFxState gfxState;
+    void turnAround (PlaybackVoice& v, bool jumpToStart) noexcept;
     void updateGlobalFx (const GfxFlags& flags, int act, int step) noexcept;
     void processGlobalFx (float& l, float& r) noexcept;
 

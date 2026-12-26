@@ -304,7 +304,20 @@ Drag the seq length control to resize the pattern from 1 to 64 steps. Lengths ov
 
 ### Transport and DAW sync
 
-The sequencer always starts from step 0 regardless of where the DAW transport begins. If you play from bar 2 or bar 5, the pattern starts at step 1, not partway through. DAW loops work correctly — the pattern cycles naturally within the loop region.
+The sequencer always starts from step 0 regardless of where the DAW transport begins. If you play from bar 2 or bar 5, the pattern starts at step 1, not partway through. When your DAW loops a section, the pattern starts again from step 1 at each pass, and each pass counts as the next play for ratios. So a 1:2 step plays every other pass, and ONCE plays only on the first.
+
+### Acts longer than a step
+
+An Act's **DIVISION** can be longer or shorter than a step. Its slices are timed from the first step it is stamped on, so it plays wherever you put it.
+
+- To hold a 1/4 slice for its whole length at a 1/16 SEQ RATE, stamp the same Act on four steps in a row. It plays once and holds across all four.
+- A blank step or a different Act cuts it short.
+- Shorter Divisions play more than once per step.
+- A step with its own locks, ratchet or ratio always starts a fresh slice.
+
+**SWING** delays every second step. Slices longer than a step move with the step they start on.
+
+*These timings, and the MOD, Slide and Reverse behaviour described below, belong to the New sound engine. Sessions on Classic play as they always did.*
 
 ---
 
@@ -334,8 +347,8 @@ Several knobs add per-Act options to the right-click context menu, below the sta
 - **SMEAR** — Smear character: **Blur** (even diffusion), **Diffuse** (irregular spread), **Freeze** (infinite hold).
 - **STUTTER** — Stutter window: **Fixed** (constant loop size), **Decaying** (shrinks 12% per cycle), **Growing** (expands 18% per cycle).
 - **VARISPEED** — Brake curve: **Linear** (steady deceleration), **Exponential** (fast initial slow-down), **Sudden** (holds speed then drops at 80%).
-- **SLIDE** — Slide curve: **Linear**, **Exponential**, **Log**, **S-Curve**. Shapes the pitch bend trajectory across the slice.
-- **REVERSE** — Reverse mode: **Random** (coin flip per slice), **Alternate** (every other fire), **Palindrome**, **Ping-Pong** (alternates on judder hits).
+- **SLIDE** — Slide curve: **Linear**, **Exponential**, **Log**, **S-Curve**. Shapes the pitch bend across the slice. With JUDDER above 1, the pitch steps from hit to hit instead and reaches the full SLIDE amount on the last one.
+- **REVERSE** — Reverse mode: **Random** (coin flip per slice), **Alternate** (every other fire), **Palindrome** (each slice, or each judder hit, plays forward then backward), **Ping-Pong** (turns round on every judder hit; with JUDDER at 1 it turns every JUDDER DIV). The REVERSE knob sets how often, except in Alternate, where anything above 0 turns it on.
 - **STEREO** — Stereo mode: **Random** pan, **Ping-Pong**, **Auto-Pan**, **Haas** delay.
 - **RING MOD** — **Quantise to scale** on/off toggle plus waveform selector: **Sine**, **Square**, **Triangle**, **Saw**.
 - **TAPE** �� Tape mode: **Classic** (balanced wow+flutter), **Wow Only** (low drift, no flutter), **Flutter Only** (high wobble, no drift), **Extreme** (both maxed).
@@ -506,6 +519,10 @@ Flipping between sync and free reinterprets the selected index, so a MOD running
 Bipolar from -1.0 to +1.0. Depth 0 means the LFO does nothing even if it's running. Negative depth inverts the shape.
 
 ### Target
+
+**How far it moves.** Full depth covers a knob's whole range. PITCH and SLIDE move up to 12 semitones either way. PITCH moves in whole semitones, or on the notes of the scale if Scale Quantise is on; below a depth of about 0.08 it detunes instead. DIVISION, LOOKBACK, RATE, JUDDER and JUDDER DIV move through their settings, and a MOD on DIVISION picks a new length each time a slice ends, so there are no gaps.
+
+A MOD on a locked knob moves around the locked value.
 
 Either the dropdown on the MOD page, or right-click the knob you want to modulate and pick **Assign to MOD 1..4**. The dropdown lists all 28 lockable knobs alphabetically. A knob with a MOD assigned shows a cyan body ring so you can spot modulation at a glance.
 

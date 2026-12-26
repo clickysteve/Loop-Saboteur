@@ -1476,7 +1476,7 @@ static juce::String describeKnob (const juce::String& paramId)
     // and arrows were coming out as mojibake (see v0.11 screenshots).
     // "Dumb quotes and ASCII dashes only" keeps every string safe.
     if (paramId == P::kParamChance)    return "CHANCE\nHow often this Act retriggers. 0 = never, 1 = every slice.";
-    if (paramId == P::kParamDivision)  return "DIVISION\nSlice length for the chopper, from 4-bar drones down to 32nds.\nLong divisions (1/2 and up) give slow, drifting patterns.";
+    if (paramId == P::kParamDivision)  return "DIVISION\nSlice length for the chopper, from 4-bar drones down to 32nds.\nIn a pattern, stamp the Act on several steps\nin a row to hold a long slice.";
     if (paramId == P::kParamLookback)  return "LOOKBACK\nHow far back in the buffer to grab a slice.\n0 = now, higher = further into the past.";
     if (paramId == P::kParamRate)      return "RATE\nPlayback speed for the grabbed slice.\nLower = longer/lower, higher = shorter/higher.";
     if (paramId == P::kParamJudder)    return "JUDDER\nStuttered re-triggers inside one slice.\nSets the number of hits.";
