@@ -1,23 +1,31 @@
 #pragma once
 
 #include <JuceHeader.h>
+#include "BinaryData.h"
 
-// Impact font helper — Linux typically doesn't have Impact installed, and
-// JUCE 8's HarfBuzz text shaper segfaults when asked to shape text with a
-// missing font. This returns a safe alternative on Linux.
+// The headline font. We ship Anton (SIL Open Font License, see
+// Resources/fonts/OFL.txt) inside the plugin instead of asking the system for
+// Impact, so the interface looks the same on macOS, Windows and Linux.
 namespace FontHelper
 {
-    inline juce::String impactFace()
+    struct Face
     {
-       #if JUCE_LINUX
-        return "Liberation Sans";
-       #else
-        return "Impact";
-       #endif
-    }
+        juce::Typeface::Ptr typeface = juce::Typeface::createSystemTypefaceFor (
+            BinaryData::AntonRegular_ttf, (size_t) BinaryData::AntonRegular_ttfSize);
+    };
 
     inline juce::Font impact (float size, int style = juce::Font::plain)
     {
-        return juce::Font (juce::FontOptions (impactFace(), size, style));
+        // Shared by every open editor, and released before JUCE shuts down.
+        const juce::SharedResourcePointer<Face> face;
+
+        // Anton's capitals fill less of the line height than Impact's did.
+        constexpr float kMatchImpactCaps = 1.135f;
+
+        juce::Font f (juce::FontOptions (face->typeface)
+                          .withMetricsKind (juce::TypefaceMetricsKind::portable)
+                          .withHeight (size * kMatchImpactCaps));
+        f.setUnderline ((style & juce::Font::underlined) != 0);
+        return f;
     }
 }

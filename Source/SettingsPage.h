@@ -137,7 +137,7 @@ private:
     // ---------- CHARACTER controls (per-Act knob modes) -----------------
     std::array<juce::TextButton, 4> driveTypeButtons;       // Tape/Tube/Diode/Fuzz
     std::array<juce::TextButton, 3> foldTopologyButtons;    // Sine/Triangle/Asymmetric
-    std::array<juce::TextButton, 5> shimmerOctaveButtons;   // +1Oct/+2Oct/-1Oct/+5th/+5th+Oct
+    std::array<juce::TextButton, (size_t) loopsab::kNumShimmerOctaves> shimmerOctaveButtons;
     std::array<juce::TextButton, 3> smearCharacterButtons;  // Blur/Diffuse/Freeze
     std::array<juce::TextButton, 3> stutterWindowButtons;   // Fixed/Decaying/Growing
     std::array<juce::TextButton, 3> varispeedCurveButtons;  // Linear/Exponential/Sudden
@@ -149,7 +149,7 @@ private:
     std::array<juce::TextButton, 4> feedbackCharacterButtons;   // Clean/Filtered/Saturated/Ducked
     std::array<juce::TextButton, 4> stretchModeButtons;         // Standard/Paulstretch/Spectral/Formant
     std::array<juce::TextButton, 4> judderShapeButtons;         // Even/Accelerating/Decelerating/Random
-    std::array<juce::TextButton, 3> lookbackBehaviourButtons;  // Fixed/Jittered/Quantised
+    std::array<juce::TextButton, (size_t) loopsab::kNumLookbackBehaviours> lookbackBehaviourButtons;
     std::array<juce::TextButton, 4> decayCurveButtons;         // Linear/Exponential/Logarithmic/Gate
 
     // ---------- GRID ACCENT -----------------------------------------------
@@ -193,6 +193,11 @@ private:
 
     // ---------- UI SCALE --------------------------------------------------
     juce::TextButton uiResetButton { "Reset UI to 100%" };
+
+    // ---------- SOUND ENGINE (global) and LEVEL TRIM (per Act) ------------
+    std::array<juce::TextButton, 2> soundEngineButtons;   // Classic / New
+    juce::Slider trimSlider;                              // -24..+24 dB
+    juce::Rectangle<int> soundEnginePanelR, trimPanelR;
 
     // Track all components for L&F application + a cheap setVisible loop.
     std::vector<juce::Component*> allInteractive;
@@ -847,6 +852,34 @@ inline void SettingsPage::buildControls()
     addAndMakeVisible (uiResetButton);
     allInteractive.push_back (&uiResetButton);
 
+    // ---------- SOUND ENGINE ----------------------------------------------
+    for (int i = 0; i < 2; ++i)
+    {
+        const int version = i == 0 ? LoopSaboteurProcessor::kEngineClassic
+                                   : LoopSaboteurProcessor::kEngineNew;
+        soundEngineButtons[(size_t) i].setButtonText (i == 0 ? "Classic" : "New");
+        soundEngineButtons[(size_t) i].setTooltip (i == 0
+            ? "The sound of versions before 1.0. Sessions saved with those versions open in Classic."
+            : "Tighter slice starts, smoother Tone, cleaner Drive, Fold and Ring Mod, pitched Shimmer.");
+        wireRadioBtn (soundEngineButtons[(size_t) i],
+                      [this, version] { return proc->getEngineVersion() == version; },
+                      [this, version] { proc->setEngineVersion (version); updateFromProcessor(); },
+                      931);
+    }
+
+    // ---------- LEVEL TRIM ------------------------------------------------
+    trimSlider.setSliderStyle (juce::Slider::LinearHorizontal);
+    trimSlider.setRange (-24.0, 24.0, 0.1);
+    trimSlider.setDoubleClickReturnValue (true, 0.0);
+    trimSlider.setTextBoxStyle (juce::Slider::TextBoxRight, false, 64, 22);
+    trimSlider.setTextValueSuffix (" dB");
+    trimSlider.setNumDecimalPlacesToDisplay (1);
+    trimSlider.setTooltip ("Level of this Act's slices. Double-click for 0 dB.");
+    trimSlider.setValue (proc->getActTrimDb (currentActIdx), juce::dontSendNotification);
+    trimSlider.onValueChange = [this] { proc->setActTrimDb (currentActIdx, (float) trimSlider.getValue()); };
+    addAndMakeVisible (trimSlider);
+    allInteractive.push_back (&trimSlider);
+
     // v0.42 — apply the initial view-mode visibility so panels not in the
     // starting view (PER-ACT by default) are hidden from the get-go.
     applyViewModeVisibility();
@@ -863,6 +896,10 @@ inline void SettingsPage::applyStencilLookAndFeel (juce::LookAndFeel* laf)
 inline void SettingsPage::updateFromProcessor()
 {
     if (! proc) return;
+
+    soundEngineButtons[0].setToggleState (proc->getEngineVersion() == LoopSaboteurProcessor::kEngineClassic, juce::dontSendNotification);
+    soundEngineButtons[1].setToggleState (proc->getEngineVersion() == LoopSaboteurProcessor::kEngineNew,     juce::dontSendNotification);
+    trimSlider.setValue (proc->getActTrimDb (currentActIdx), juce::dontSendNotification);
 
     // Engine: read through per-Act accessors.
     stageBox.setSelectedId (proc->getActEngineStage (currentActIdx) + 1, juce::dontSendNotification);
@@ -1090,7 +1127,8 @@ inline void SettingsPage::applyViewModeVisibility()
         &displayWaveform, &displayTooltips, &displayPageFollow, &setDefaultsBtn,
         &scaleRootBox, &scaleTypeBox,
         &fineToggle,
-        &uiResetButton
+        &uiResetButton,
+        &soundEngineButtons[0], &soundEngineButtons[1]
     };
     // Per-Act-scope panels' interactive children.
     juce::Component* perActControls[] = {
@@ -1103,7 +1141,6 @@ inline void SettingsPage::applyViewModeVisibility()
         &engineSubTab, &characterSubTab,
         &driveTypeButtons[0], &driveTypeButtons[1], &driveTypeButtons[2], &driveTypeButtons[3],
         &foldTopologyButtons[0], &foldTopologyButtons[1], &foldTopologyButtons[2],
-        &shimmerOctaveButtons[0], &shimmerOctaveButtons[1], &shimmerOctaveButtons[2], &shimmerOctaveButtons[3], &shimmerOctaveButtons[4],
         &smearCharacterButtons[0], &smearCharacterButtons[1], &smearCharacterButtons[2],
         &stutterWindowButtons[0], &stutterWindowButtons[1], &stutterWindowButtons[2],
         &varispeedCurveButtons[0], &varispeedCurveButtons[1], &varispeedCurveButtons[2],
@@ -1115,15 +1152,16 @@ inline void SettingsPage::applyViewModeVisibility()
         &feedbackCharacterButtons[0], &feedbackCharacterButtons[1], &feedbackCharacterButtons[2], &feedbackCharacterButtons[3],
         &stretchModeButtons[0], &stretchModeButtons[1], &stretchModeButtons[2], &stretchModeButtons[3],
         &judderShapeButtons[0], &judderShapeButtons[1], &judderShapeButtons[2], &judderShapeButtons[3],
-        &lookbackBehaviourButtons[0], &lookbackBehaviourButtons[1], &lookbackBehaviourButtons[2],
         &decayCurveButtons[0], &decayCurveButtons[1], &decayCurveButtons[2], &decayCurveButtons[3],
         &stereoButtons[0], &stereoButtons[1], &stereoButtons[2], &stereoButtons[3],
         &fxAll, &fxDrive, &fxTone, &fxRing, &fxFold, &fxCrunch,
-        &ringQuant
+        &ringQuant, &trimSlider
     };
 
     for (auto* c : globalControls)  if (c) c->setVisible (  showGlobalView);
     for (auto* c : perActControls)  if (c) c->setVisible (! showGlobalView);
+    for (auto& b : shimmerOctaveButtons)     b.setVisible (! showGlobalView);
+    for (auto& b : lookbackBehaviourButtons) b.setVisible (! showGlobalView);
 
     applySubTabVisibility();
 }
@@ -1208,6 +1246,7 @@ inline void SettingsPage::paint (juce::Graphics& g)
         paintPanelHeader (g, scalePanelR,     "Scale Quantise");
         paintPanelHeader (g, pitchPanelR,     "Pitch / Slide");
         paintPanelHeader (g, uiPanelR,        "UI Scale");
+        paintPanelHeader (g, soundEnginePanelR, "Sound Engine");
     }
     else
     {
@@ -1215,6 +1254,7 @@ inline void SettingsPage::paint (juce::Graphics& g)
         paintPanelHeader (g, stereoPanelR,    "Stereo");
         paintPanelHeader (g, fxPanelR,        "FX on Dry Signal");
         paintPanelHeader (g, ringModPanelR,   "Ring Mod");
+        paintPanelHeader (g, trimPanelR,      "Act Level");
 
         // v0.5.0 — CHARACTER panel header.
         paintPanelHeader (g, characterPanelR, "Character");
@@ -1254,7 +1294,7 @@ inline void SettingsPage::paint (juce::Graphics& g)
         eng.removeFromTop (22);   // AA ON/OFF row
         eng.removeFromTop (2);
         label (eng.removeFromTop (12),
-               juce::String::fromUTF8 ("\xce\xbc-LAW   (S950-STYLE COMPANDING)"));
+               juce::String::fromUTF8 ("\xc2\xb5-LAW   (S950-STYLE COMPANDING)"));
         eng.removeFromTop (22);   // μ-law ON/OFF row
         eng.removeFromTop (3);
         label (eng.removeFromTop (14), "FILTER MODE");
@@ -1386,6 +1426,7 @@ inline void SettingsPage::resized()
         stereoPanelR   = {};
         fxPanelR       = {};
         ringModPanelR  = {};
+        trimPanelR     = {};
 
         const int colW = (bounds.getWidth() - gap) / 2;
         auto colA = bounds.removeFromLeft (colW);
@@ -1400,8 +1441,8 @@ inline void SettingsPage::resized()
                      { &accentPanelR, &transportPanelR, &freezePanelR,
                        &displayPanelR });
         layoutStack (colB,
-                     { 116, 74, 98 },
-                     { &scalePanelR, &pitchPanelR, &uiPanelR });
+                     { 116, 74, 88, 88 },
+                     { &scalePanelR, &pitchPanelR, &uiPanelR, &soundEnginePanelR });
     }
     else
     {
@@ -1414,6 +1455,7 @@ inline void SettingsPage::resized()
         scalePanelR     = {};
         pitchPanelR     = {};
         uiPanelR        = {};
+        soundEnginePanelR = {};
 
         const int perActW  = bounds.getWidth();
         const int engineW  = juce::jmax (280, (perActW - gap) * 60 / 100);
@@ -1556,8 +1598,8 @@ inline void SettingsPage::resized()
         // footer band on Ring Mod. FX panel in particular gets +12 to
         // keep its six toggles clear of the new 36pt header.
         layoutStack (colMisc,
-                     { 88, 256, 108 },
-                     { &stereoPanelR, &fxPanelR, &ringModPanelR });
+                     { 88, 150, 96, 68 },
+                     { &stereoPanelR, &fxPanelR, &ringModPanelR, &trimPanelR });
     }
 
     // v0.42.2 — header band grew from 28→36 so every "withTrimmedTop(28)"
@@ -1597,6 +1639,14 @@ inline void SettingsPage::resized()
         auto inner = uiPanelR.reduced (10, 40).withHeight (34);
         uiResetButton.setBounds (inner.reduced (2, 2));
     }
+    // SOUND ENGINE
+    {
+        auto inner = soundEnginePanelR.reduced (10, 40).withHeight (34);
+        soundEngineButtons[0].setBounds (inner.removeFromLeft (inner.getWidth() / 2).reduced (2, 2));
+        soundEngineButtons[1].setBounds (inner.reduced (2, 2));
+    }
+    // ACT LEVEL
+    trimSlider.setBounds (trimPanelR.reduced (10, 0).withTrimmedTop (36).withHeight (26));
     // SCALE QUANTISE
     {
         auto inner = scalePanelR.reduced (10, 8).withTrimmedTop (36);
@@ -1612,8 +1662,8 @@ inline void SettingsPage::resized()
         // v0.42.2 — header 28→36, footer now reserves 22pt, so the toggle
         // lives in the middle band between them.
         auto inner = ringModPanelR.reduced (10, 10)
-                                   .withTrimmedTop (36)
-                                   .withTrimmedBottom (24);
+                                   .withTrimmedTop (26)
+                                   .withTrimmedBottom (18);
         ringQuant.setBounds (inner.removeFromTop (30).reduced (2, 2));
     }
     // STEREO
@@ -1627,17 +1677,13 @@ inline void SettingsPage::resized()
     // GLOBAL FX (FX on dry)
     {
         auto inner = fxPanelR.reduced (10, 8).withTrimmedTop (36);
-        fxAll   .setBounds (inner.removeFromTop (30).reduced (2, 2));
-        inner.removeFromTop (4);
-        fxDrive .setBounds (inner.removeFromTop (30).reduced (2, 2));
-        fxTone  .setBounds (inner.removeFromTop (30).reduced (2, 2));
-        fxRing  .setBounds (inner.removeFromTop (30).reduced (2, 2));
-        fxFold  .setBounds (inner.removeFromTop (30).reduced (2, 2));
-        // v0.42.2 — Crunch (bits/rate) routing sits here as the 5th
-        // bit-reduction toggle. It's now part of "All" so Drive/Tone/
-        // Ring/Fold/Crunch all flip together when "All" is toggled.
-        inner.removeFromTop (4);
-        fxCrunch.setBounds (inner.removeFromTop (30).reduced (2, 2));
+        juce::TextButton* rows[3][2] = { { &fxAll, &fxDrive }, { &fxTone, &fxRing }, { &fxFold, &fxCrunch } };
+        for (auto& pair : rows)
+        {
+            auto row = inner.removeFromTop (32);
+            pair[0]->setBounds (row.removeFromLeft (row.getWidth() / 2).reduced (2, 2));
+            pair[1]->setBounds (row.reduced (2, 2));
+        }
     }
     // PITCH / SLIDE
     {

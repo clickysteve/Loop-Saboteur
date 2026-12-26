@@ -662,7 +662,8 @@ LoopSaboteurEditor::LoopSaboteurEditor (LoopSaboteurProcessor& p)
 
     };
     setSize (960, 876);
-    setWantsKeyboardFocus (true);  // v0.30 — Cmd+Z undo
+    setWantsKeyboardFocus (true);  // Cmd+Z undo
+    addMouseListener (&editWatcher, true);
 
     // v0.13 — lookahead is gone from the UI. Clear any legacy non-zero
     // value (e.g. state files written in v0.12) so the plugin reports
@@ -1138,26 +1139,19 @@ LoopSaboteurEditor::LoopSaboteurEditor (LoopSaboteurProcessor& p)
     clearAllButton.onClick = [this]
     {
         if (editLockStep >= 0) exitLockEditMode();
-        processorRef.pushUndoSnapshot();
+        processorRef.undoCheckpoint();
         processorRef.clearAllSteps();
         refreshStepCells();
     };
     innerContent.addAndMakeVisible (clearAllButton);
 
-    // v0.30 — UNDO. Single-level, restores the step grid from before
-    // the last destructive operation (Clear, Randomize, Pattern).
+    // UNDO / REDO. Click steps back, right-click steps forward.
     styleHeaderBtn (undoButton);
-    undoButton.setTooltip ("Undo the last destructive step operation (Clear, Randomize, Pattern). Also Cmd+Z.");
-    undoButton.onClick = [this]
-    {
-        if (processorRef.popUndo())
-        {
-            refreshStepCells();
-            refreshSceneButtons();
-            refreshLengthDisplay();
-            refreshPageButton();
-        }
-    };
+    undoButton.setButtonText ("UNDO");
+    undoButton.setTooltip ("Undo the last change (Cmd+Z / Ctrl+Z). "
+                           "Right-click to redo (Cmd+Shift+Z / Ctrl+Shift+Z).");
+    undoButton.onClick      = [this] { doUndo (false); };
+    undoButton.onRightClick = [this] { doUndo (true); };
     innerContent.addAndMakeVisible (undoButton);
 
     // v0.11 — RANDOMIZE. Click opens a popup with tiers from "just
@@ -1171,7 +1165,7 @@ LoopSaboteurEditor::LoopSaboteurEditor (LoopSaboteurProcessor& p)
     randomizeButton.onClick = [this] { showRandomizeMenu(); };
     randomizeButton.onRightClick = [this]
     {
-        processorRef.pushUndoSnapshot();
+        processorRef.undoCheckpoint();
         processorRef.clearAllSteps();
         refreshStepCells();
     };
@@ -2231,20 +2225,53 @@ void LoopSaboteurEditor::spawnRatRun()
     ratRun->launch (getLocalBounds());
 }
 
-// v0.30 — Cmd+Z (Mac) / Ctrl+Z (Win/Lin) single-level undo for the
-// step grid. Restores the snapshot captured before the last destructive
-// bulk operation (clear, randomize, pattern apply).
+void LoopSaboteurEditor::doUndo (bool redoInstead)
+{
+    if (editLockStep >= 0) exitLockEditMode();
+    if (redoInstead ? processorRef.redo() : processorRef.undo())
+        refreshAll();
+}
+
+// Everything the user can see that does not follow the processor by itself.
+void LoopSaboteurEditor::refreshAll()
+{
+    refreshStepCells();
+    refreshSceneButtons();
+    refreshLengthDisplay();
+    refreshPageButton();
+    updatePresetNameLabel();
+    if (settingsPage != nullptr) settingsPage->updateFromProcessor();
+    if (modPage != nullptr)      modPage->setCurrentActTab (processorRef.getSelectedScene());
+}
+
+// Feeds the undo history. Works out whether the user is busy in this window,
+// so that knob moves coming from host automation do not become undo steps.
+void LoopSaboteurEditor::trackEdits()
+{
+    const auto now   = juce::Time::getMillisecondCounter();
+    const bool mouse = juce::ModifierKeys::currentModifiers.isAnyMouseButtonDown();
+    const bool modal = juce::ModalComponentManager::getInstance()->getNumModalComponents() > 0;
+
+    auto* focus = juce::Component::getCurrentlyFocusedComponent();
+    const bool typing = dynamic_cast<juce::TextEditor*> (focus) != nullptr && isParentOf (focus);
+
+    const auto touched = editWatcher.lastTouchMs;
+    const bool recent  = touched != 0 && now - touched < 700;
+    if (typing || (recent && (mouse || modal)))
+        editWatcher.lastTouchMs = juce::jmax (1u, now);     // still at it
+
+    processorRef.updateUndo (recent, ! mouse && ! modal && now - editWatcher.lastWheelMs > 400);
+
+    const float alpha = processorRef.canUndo() ? 1.0f : 0.35f;
+    if (std::abs (undoButton.getAlpha() - alpha) > 0.01f)
+        undoButton.setAlpha (alpha);
+}
+
 bool LoopSaboteurEditor::keyPressed (const juce::KeyPress& key)
 {
     if (key.getModifiers().isCommandDown() && key.getKeyCode() == 'Z')
     {
-        if (processorRef.popUndo())
-        {
-            refreshStepCells();
-            refreshSceneButtons();
-            refreshLengthDisplay();
-            refreshPageButton();
-        }
+        doUndo (key.getModifiers().isShiftDown());
         return true;
     }
 
@@ -2916,9 +2943,17 @@ void LoopSaboteurEditor::timerCallback()
     if (seqOnButton.getToggleState() != seq)
         seqOnButton.setToggleState (seq, juce::dontSendNotification);
 
+    const bool bypassed = processorRef.isMasterBypassed();
+    if (bypassButton.getToggleState() != bypassed)
+        bypassButton.setToggleState (bypassed, juce::dontSendNotification);
+
     const int sel = processorRef.getSelectedScene();
     if (! sceneButtons[sel].getToggleState())
+    {
+        // Changed by MIDI, automation, undo or a loaded session.
+        if (editLockStep >= 0) exitLockEditMode();
         refreshSceneButtons();
+    }
 
     // v0.9 — AUTO-follow pattern length is applied from inside the
     // processor when the user stamps/clears a step, so the editor has
@@ -3118,10 +3153,7 @@ void LoopSaboteurEditor::timerCallback()
         colourSwappedByForce = false;
     }
 
-    // v0.30 — dim/brighten the UNDO button based on availability.
-    const float undoAlpha = processorRef.hasUndo() ? 1.0f : 0.35f;
-    if (std::abs (undoButton.getAlpha() - undoAlpha) > 0.01f)
-        undoButton.setAlpha (undoAlpha);
+    trackEdits();
 
     // BUG 1 fix: update preset label on timer tick so it reflects user edits
     // (when preset idx becomes -1 after knob motion)
@@ -4355,6 +4387,22 @@ void LoopSaboteurEditor::showActIoMenu()
 
         m.addSubMenu ("Load preset into act (" + letter + ")...", presetCurrent);
 
+        juce::PopupMenu setupMenu;
+        for (int i = 0; i < LoopSaboteurProcessor::getNumSetups(); ++i)
+        {
+            juce::PopupMenu::Item item (LoopSaboteurProcessor::getSetupName (i));
+            item.shortcutKeyDescription = LoopSaboteurProcessor::getSetupDescription (i);
+            item.action = [this, i]
+            {
+                if (editLockStep >= 0) exitLockEditMode();
+                processorRef.undoCheckpoint();
+                processorRef.applySetup (i);
+                refreshAll();
+            };
+            setupMenu.addItem (std::move (item));
+        }
+        m.addSubMenu ("Load a setup (all 8 acts + pattern)...", setupMenu);
+
         // v0.7.0 — styled save dialog with category picker.
         m.addItem ("Save act " + letter + " as user preset...",
                    [this, letter] { showSavePresetDialog ("Act " + letter); });
@@ -5563,7 +5611,7 @@ void LoopSaboteurEditor::pasteStep (int stepIdx)
     if (! stepClipboard.valid)
         return;
 
-    processorRef.pushUndoSnapshot();
+    processorRef.undoCheckpoint();
 
     processorRef.setStepScene   (stepIdx, stepClipboard.scene);
     processorRef.setStepRatio   (stepIdx, stepClipboard.ratio);
@@ -5646,7 +5694,7 @@ void LoopSaboteurEditor::pasteSelection (int startStep)
     if (startStep < 0 || startStep >= LoopSaboteurProcessor::kMaxSteps)
         return;
 
-    processorRef.pushUndoSnapshot();
+    processorRef.undoCheckpoint();
 
     // Paste the clipboard starting at startStep, wrapping if needed
     for (size_t idx = 0; idx < multiStepClipboard.size(); ++idx)
@@ -5706,7 +5754,7 @@ void LoopSaboteurEditor::pastePage()
     if (multiStepClipboard.empty())
         return;
 
-    processorRef.pushUndoSnapshot();
+    processorRef.undoCheckpoint();
 
     const int pageStart = currentPage * LoopSaboteurProcessor::kStepsPerPage;
     const int pageEnd   = pageStart + LoopSaboteurProcessor::kStepsPerPage;
@@ -6070,7 +6118,7 @@ void LoopSaboteurEditor::showRandomizeMenu()
     {
         patterns.addItem (label, [this, action = std::move (action)]
         {
-            processorRef.pushUndoSnapshot();
+            processorRef.undoCheckpoint();
             action();
             refreshStepCells();
         });
@@ -6097,7 +6145,7 @@ void LoopSaboteurEditor::showRandomizeMenu()
                                  + juce::String (seqLen) + ")" + suffix;
         euc.addItem (label, [this, pulses]
         {
-            processorRef.pushUndoSnapshot();
+            processorRef.undoCheckpoint();
             processorRef.placeEuclidean (pulses);
             refreshStepCells();
         });
@@ -6111,7 +6159,7 @@ void LoopSaboteurEditor::showRandomizeMenu()
     euc.addItem ("Go wild",
                  [this]
                  {
-                     processorRef.pushUndoSnapshot();
+                     processorRef.undoCheckpoint();
                      const int len = processorRef.getSeqLength();
                      const int lo  = juce::jmax (1, len / 4);
                      const int hi  = juce::jmax (lo + 1, (3 * len) / 4);
@@ -6126,7 +6174,7 @@ void LoopSaboteurEditor::showRandomizeMenu()
     patterns.addItem ("Go wild (any pattern)",
                       [this]
                       {
-                          processorRef.pushUndoSnapshot();
+                          processorRef.undoCheckpoint();
                           auto& r = juce::Random::getSystemRandom();
                           switch (r.nextInt (9))
                           {
@@ -6156,7 +6204,7 @@ void LoopSaboteurEditor::showRandomizeMenu()
     m.addItem ("Subtle",
                [this]
                {
-                   processorRef.pushUndoSnapshot();
+                   processorRef.undoCheckpoint();
                    processorRef.randomizeActValues (0.35f);
                    processorRef.loadSceneToKnobs (processorRef.getSelectedScene());
                    refreshSceneButtons();
@@ -6164,7 +6212,7 @@ void LoopSaboteurEditor::showRandomizeMenu()
     m.addItem ("Not Subtle",
                [this]
                {
-                   processorRef.pushUndoSnapshot();
+                   processorRef.undoCheckpoint();
                    processorRef.randomizeActValues (1.0f);
                    processorRef.loadSceneToKnobs (processorRef.getSelectedScene());
                    refreshSceneButtons();
@@ -6174,7 +6222,7 @@ void LoopSaboteurEditor::showRandomizeMenu()
     m.addItem ("Randomise EVERYTHING",
                [this]
                {
-                   processorRef.pushUndoSnapshot();
+                   processorRef.undoCheckpoint();
                    processorRef.randomizeEverything();
                    processorRef.loadSceneToKnobs (processorRef.getSelectedScene());
                    refreshStepCells();

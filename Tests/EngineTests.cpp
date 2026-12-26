@@ -390,6 +390,147 @@ static void testRobustness()
     check (peak < 4.0f, "random settings stay bounded (peak " + juce::String (peak, 2) + ")");
 }
 
+static void testUndo()
+{
+    std::cout << "Undo\n";
+    Rig r;
+    auto tick = [&] (bool user) { r.p->updateUndo (user, true); };
+    tick (false);
+    check (! r.p->canUndo(), "nothing to undo at first");
+
+    r.set ("drive", 0.5f); tick (true);
+    r.set ("drive", 0.8f); tick (true);
+    r.p->setSelectedScene (2); r.p->loadSceneToKnobs (2); tick (true);
+    r.p->setStepScene (3, 2); r.p->setStepLock (3, 0, 5.0f); tick (true);
+    check (r.p->undoSteps.size() == 3, "three edits make three steps, opening an Act makes none");
+
+    r.p->undo();
+    check (r.p->getStepScene (3) == -1 && std::isnan (r.p->getStepLock (3, 0)), "step and p-lock undone");
+    r.p->undo();
+    check (std::abs (r.get ("drive") - 0.5f) < 1e-3f && r.p->getSelectedScene() == 0, "knob undone, in the Act it belongs to");
+    r.p->undo();
+    check (r.get ("drive") < 1e-3f && ! r.p->canUndo(), "back to the start");
+    r.p->redo(); r.p->redo(); r.p->redo();
+    check (r.p->getStepScene (3) == 2 && std::abs (r.p->scenes[0].drive - 0.8f) < 1e-3f && ! r.p->canRedo(), "redo goes all the way forward");
+
+    r.set ("tone", 0.2f); tick (false);
+    check (r.p->undoSteps.size() == 3, "host automation makes no steps");
+    r.p->undoCheckpoint(); r.p->randomizeEverything(); r.p->undo();
+    check (std::abs (r.p->scenes[2].tone - 0.2f) < 1e-3f && r.p->getStepScene (3) == 2, "Randomise EVERYTHING can be undone");
+    r.set ("fold", 0.3f); tick (true);
+    check (! r.p->canRedo(), "a new edit drops the redo steps");
+
+    juce::MemoryBlock mb;
+    r.p->getStateInformation (mb);
+    r.p->setStateInformation (mb.getData(), (int) mb.getSize());
+    tick (false);
+    check (! r.p->canUndo(), "loading a session clears the history");
+}
+
+// Two bars of drums and bass, about as loud as a loop off a sample pack.
+static std::vector<float> makeLoop()
+{
+    std::vector<float> v (96000);
+    juce::Random r (3);
+    auto hit = [&] (double beat, double gain, double decaySec, auto tone)
+    {
+        const long at = (long) (beat * 12000);              // 16ths at 120 bpm are 6000 samples
+        for (long i = 0; i < (long) (decaySec * 48000 * 5) && at + i < 96000; ++i)
+            v[(size_t) (at + i)] += (float) (gain * std::exp (-i / (decaySec * 48000)) * tone (i / 48000.0));
+    };
+    auto kickTone  = [] (double s) { return std::sin (2 * 3.14159 * (50 * s + 4.0 * (1 - std::exp (-s * 30)))); };
+    auto snareTone = [&] (double s) { return 0.6 * (r.nextFloat() * 2 - 1) + 0.5 * std::sin (2 * 3.14159 * 190 * s); };
+    auto hatTone   = [&, z = 0.0f] (double) mutable { const float x = r.nextFloat() * 2 - 1, y = x - z; z = x; return (double) y; };
+    for (int bar = 0; bar < 2; ++bar)
+    {
+        const double o = bar * 4.0;
+        for (double b : { 0.0, 1.25, 2.5 })                        hit (o + b, 0.75, 0.09, kickTone);
+        for (double b : { 1.0, 3.0, 3.75 })                        hit (o + b, b > 3.5 ? 0.3 : 0.6, 0.06, snareTone);
+        for (int k = 0; k < 8; ++k)                                hit (o + k * 0.5, k % 2 ? 0.16 : 0.1, 0.02, hatTone);
+        const double notes[] = { 55.0, 55.0, 65.4, 49.0 };
+        for (int k = 0; k < 4; ++k)
+            hit (o + k + 0.5, 0.22, 0.12, [f = notes[k]] (double s) { return std::sin (2 * 3.14159 * f * s) + 0.4 * std::sin (4 * 3.14159 * f * s); });
+    }
+    for (auto& x : v) x = juce::jlimit (-0.98f, 0.98f, x);
+    return v;
+}
+
+// Loudness of a preset against the loop it plays on, in dB.
+static double presetLevel (int preset, float trimDb, float* peak = nullptr)
+{
+    static const auto loop = makeLoop();
+    Rig r;
+    r.p->applyActPreset (0, preset);
+    r.p->scenes[0].trimDb = trimDb;
+    r.p->loadSceneToKnobs (0);
+    double in = 0, out = 0;
+    r.run (48000 * 10, [&] (long t) { return loop[(size_t) (t % 96000)]; }, [&] (long t, float l, float rr)
+    {
+        if (t < 96000) return;
+        const double d = loop[(size_t) (t % 96000)];
+        in += 2 * d * d; out += l * l + rr * rr;
+        if (peak != nullptr) *peak = juce::jmax (*peak, std::abs (l), std::abs (rr));
+    });
+    return dB (out / in);
+}
+
+static bool isSilentPreset (int i) { return juce::String (P::getActPreset (i).name).startsWith ("Cage"); }
+
+// Prints a fresh kPresetTrimDb table. Not a check. Takes a couple of minutes;
+// "levels 0 24" does only presets 0 to 23, to run parts side by side.
+static void printLevels (int from, int to)
+{
+    for (int i = from; i < juce::jmin (to, P::getNumActPresets()); ++i)
+    {
+        const auto& p = P::getActPreset (i);
+        float trim = 0.0f;
+        const double before = presetLevel (i, 0.0f);
+        if (! isSilentPreset (i))
+            for (int pass = 0; pass < 5; ++pass)
+                trim = (float) juce::jlimit (-12.0, 6.0, trim - presetLevel (i, trim));
+        std::cout << "        " << juce::String (std::round (trim * 2.0f) / 2.0f, 1).paddedLeft (' ', 5) << "f,   // "
+                  << p.category << " / " << p.name << " (" << juce::String (before, 1) << " dB before)" << std::endl;
+    }
+}
+
+static void testPresets()
+{
+    std::cout << "Presets\n";
+    check (std::size_t (P::getNumActPresets()) == P::kNumPresetTrims, "every preset has a level match");
+    juce::StringArray names, off, loud;
+    for (int i = 0; i < P::getNumActPresets(); ++i)
+    {
+        names.addIfNotAlreadyThere (P::getActPreset (i).name);
+        if (isSilentPreset (i)) continue;
+        float peak = 0.0f;
+        const double level = presetLevel (i, P::getActPreset (i).trimDb, &peak);
+        if (level > 2.0 || level < -4.0) off.add (juce::String (P::getActPreset (i).name) + " " + juce::String (level, 1));
+        if (peak > 1.0f)            loud.add (juce::String (P::getActPreset (i).name) + " " + juce::String (peak, 2));
+    }
+    check (names.size() == P::getNumActPresets(), juce::String (names.size()) + " presets, no two with the same name");
+    check (off.isEmpty(), "none jumps out: all between -4 and +2 dB of the loop they play on. " + off.joinIntoString (", "));
+    check (loud.isEmpty(), "none goes over 0 dBFS. " + loud.joinIntoString (", "));
+
+    for (int i = 0; i < P::getNumSetups(); ++i)
+    {
+        Rig r;
+        r.p->applySetup (i);
+        int stamped = 0; juce::String silent;
+        for (int s = 0; s < r.p->getSeqLength(); ++s)
+        {
+            const int act = r.p->getStepScene (s);
+            if (act < 0) continue;
+            ++stamped;
+            Rig one; one.p->applySetup (i); one.p->clearAllSteps(); one.p->setSeqLength (r.p->getSeqLength());
+            one.p->setStepScene (s, act); one.p->scenes[act].chance = 1.0f;
+            one.run (6000L * r.p->getSeqLength() - 512, [] (long) { return 0.1f; });
+            if (one.p->fireCounter == 0) silent << " " << (s + 1);
+        }
+        check (stamped > 3 && silent.isEmpty() && r.p->getSeqLength() % 16 == 0,
+               P::getSetupName (i) + ": " + juce::String (stamped) + " steps, all play." + silent);
+    }
+}
+
 static void testBypassAndLookahead()
 {
     std::cout << "Bypass and lookahead\n";
@@ -444,10 +585,15 @@ static void testCost()
 int main (int argc, char** argv)
 {
     juce::ScopedJuceInitialiser_GUI init;
+    if (argc > 1 && juce::String (argv[1]) == "levels") 
+    {
+        printLevels (argc > 2 ? std::atoi (argv[2]) : 0, argc > 3 ? std::atoi (argv[3]) : 1000);
+        return 0;
+    }
     struct { const char* name; void (*fn)(); } tests[] = {
         { "state", testState }, { "edges", testSliceEdges }, { "transparency", testTransparency },
         { "filter", testFilterAndShapers }, { "buffer", testBufferSafety }, { "acts", testActs },
-        { "onsets", testOnsets }, { "robustness", testRobustness }, { "bypass", testBypassAndLookahead },
+        { "onsets", testOnsets }, { "robustness", testRobustness }, { "bypass", testBypassAndLookahead }, { "undo", testUndo }, { "presets", testPresets },
         { "cost", testCost } };
     for (auto& t : tests)
         if (argc < 2 || juce::String (argv[1]) == t.name)

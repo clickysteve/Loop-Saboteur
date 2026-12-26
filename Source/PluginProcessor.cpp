@@ -50,11 +50,12 @@ namespace
     }
 
     // Engine 2 version. `clean` is the recent peak of the untouched input: audio
-    // the plugin has not changed passes through exactly, however hot it is.
+    // the plugin has not changed passes through exactly, however hot it is. The
+    // output never exceeds 0 dBFS unless the input already did.
     inline float softLimitAbove (float x, float clean) noexcept
     {
-        constexpr float range = 0.1f;
         const float threshold = juce::jmax (0.9f, clean);
+        const float range     = juce::jmax (0.001f, 1.0f - threshold);
         const float a = std::abs (x);
         if (a <= threshold) return x;
         const float over = a - threshold;
@@ -1030,6 +1031,15 @@ const juce::String& LoopSaboteurProcessor::lockableIdForIndex (int slot)
     return cache[slot];
 }
 
+// Knobs that belong to the open Act.
+static const char* const kMirrorIds[] = {
+    LoopSaboteurProcessor::kParamDivision, LoopSaboteurProcessor::kParamLookback, LoopSaboteurProcessor::kParamRate, LoopSaboteurProcessor::kParamJudder, LoopSaboteurProcessor::kParamJudderDiv,
+    LoopSaboteurProcessor::kParamPitch, LoopSaboteurProcessor::kParamSlide, LoopSaboteurProcessor::kParamDecay, LoopSaboteurProcessor::kParamReverse, LoopSaboteurProcessor::kParamCrunch, LoopSaboteurProcessor::kParamCrushRate,
+    LoopSaboteurProcessor::kParamMix, LoopSaboteurProcessor::kParamChance, LoopSaboteurProcessor::kParamDrive, LoopSaboteurProcessor::kParamTone, LoopSaboteurProcessor::kParamFeedback,
+    LoopSaboteurProcessor::kParamTape, LoopSaboteurProcessor::kParamRingMod, LoopSaboteurProcessor::kParamVarispeed, LoopSaboteurProcessor::kParamStereo, LoopSaboteurProcessor::kParamStretch, LoopSaboteurProcessor::kParamShimmer, LoopSaboteurProcessor::kParamRes,
+    LoopSaboteurProcessor::kParamFold, LoopSaboteurProcessor::kParamGate, LoopSaboteurProcessor::kParamSmear, LoopSaboteurProcessor::kParamStutter, LoopSaboteurProcessor::kParamChaos
+};
+
 // ----------------------------------------------------------------------------
 //  Construction
 // ----------------------------------------------------------------------------
@@ -1110,13 +1120,6 @@ LoopSaboteurProcessor::LoopSaboteurProcessor()
     // user-facing knob change is captured. Registering on specific IDs
     // keeps the callback fast — one per change rather than one per all
     // params.
-    static const char* const kMirrorIds[] = {
-        kParamDivision, kParamLookback, kParamRate, kParamJudder, kParamJudderDiv,
-        kParamPitch, kParamSlide, kParamDecay, kParamReverse, kParamCrunch, kParamCrushRate,
-        kParamMix, kParamChance, kParamDrive, kParamTone, kParamFeedback,
-        kParamTape, kParamRingMod, kParamVarispeed, kParamStereo, kParamStretch, kParamShimmer, kParamRes,
-        kParamFold, kParamGate, kParamSmear, kParamStutter, kParamChaos
-    };
     for (auto* id : kMirrorIds)
         apvts.addParameterListener (id, this);
     for (auto* id : { kParamAct, kParamSeqOn, kParamBypass })
@@ -2314,15 +2317,42 @@ static const LoopSaboteurProcessor::ActPreset kActPresets[] =
     },
 };
 
+#include "FactoryPresets.h"
+
+// The original presets first, then the 1.0 ones. Order matters: sessions
+// remember a preset by its position.
+static const std::vector<LoopSaboteurProcessor::ActPreset>& allActPresets()
+{
+    static const auto list = []
+    {
+        std::vector<LoopSaboteurProcessor::ActPreset> v (std::begin (kActPresets), std::end (kActPresets));
+        for (auto& p : v)
+        {
+            p.category = "Originals";
+            // Designed when Shimmer was the aliased sparkle.
+            if (p.shimmer > 0.0f && p.shimmerOctave == loopsab::kShimmerUp1)
+                p.shimmerOctave = loopsab::kShimmerSparkle;
+        }
+        for (auto& p : factory::makeActs())
+            v.push_back (p);
+
+        const size_t numTrims = std::size (factory::kPresetTrimDb);
+        for (size_t i = 0; i < juce::jmin (v.size(), numTrims); ++i)
+            v[i].trimDb = factory::kPresetTrimDb[i];
+        return v;
+    }();
+    return list;
+}
+
 int LoopSaboteurProcessor::getNumActPresets() noexcept
 {
-    return (int) (sizeof (kActPresets) / sizeof (kActPresets[0]));
+    return (int) allActPresets().size();
 }
 
 const LoopSaboteurProcessor::ActPreset& LoopSaboteurProcessor::getActPreset (int idx) noexcept
 {
     idx = juce::jlimit (0, getNumActPresets() - 1, idx);
-    return kActPresets[idx];
+    return allActPresets()[(size_t) idx];
 }
 
 void LoopSaboteurProcessor::applyActPreset (int sceneIdx, int presetIdx)
@@ -2332,7 +2362,7 @@ void LoopSaboteurProcessor::applyActPreset (int sceneIdx, int presetIdx)
 
     applyingPreset = true;  // Suppress auto-mirror reset of preset idx
 
-    const auto& p = kActPresets[presetIdx];
+    const auto& p = getActPreset (presetIdx);
     auto& s = scenes[sceneIdx];
 
     s.divisionIdx .store (p.divisionIdx);
@@ -2405,6 +2435,7 @@ void LoopSaboteurProcessor::applyActPreset (int sceneIdx, int presetIdx)
     s.judderShape       .store (p.judderShape);
     s.lookbackBehaviour .store (p.lookbackBehaviour);
     s.decayCurve        .store (p.decayCurve);
+    s.trimDb            .store (p.trimDb);
 
     // v0.38 — also apply the 4 MODs carried by this preset. Reset first
     // so a preset that uses fewer than 4 MODs actively wipes any stale
@@ -2438,6 +2469,58 @@ void LoopSaboteurProcessor::applyActPreset (int sceneIdx, int presetIdx)
     scenePresetIdx[sceneIdx].store (presetIdx);
 
     applyingPreset = false;  // Resume normal auto-mirror behavior
+}
+
+const std::size_t LoopSaboteurProcessor::kNumPresetTrims = std::size (factory::kPresetTrimDb);
+
+int LoopSaboteurProcessor::findActPreset (const juce::String& name) noexcept
+{
+    const auto& all = allActPresets();
+    for (size_t i = 0; i < all.size(); ++i)
+        if (name == all[i].name) return (int) i;
+    return -1;
+}
+
+int LoopSaboteurProcessor::getNumSetups() noexcept                        { return (int) factory::setups().size(); }
+juce::String LoopSaboteurProcessor::getSetupName (int idx)                { return factory::setups()[(size_t) idx].name; }
+juce::String LoopSaboteurProcessor::getSetupDescription (int idx)         { return factory::setups()[(size_t) idx].description; }
+
+// Fills all eight Acts and the pattern, and turns the sequencer on.
+void LoopSaboteurProcessor::applySetup (int idx)
+{
+    if (idx < 0 || idx >= getNumSetups()) return;
+    const auto& setup = factory::setups()[(size_t) idx];
+
+    for (int i = 0; i < kNumScenes; ++i)
+        applyActPreset (i, findActPreset (setup.acts[i]));
+
+    clearAllSteps();
+    int step = 0;
+    for (const char* c = setup.pattern; *c != 0 && step < kMaxSteps; ++c)
+    {
+        if (*c == '|' || *c == ' ') continue;
+        if (*c >= 'A' && *c <= 'H') setStepScene (step, *c - 'A');
+        ++step;
+    }
+    setSeqLength (step);
+    for (const auto& t : setup.tweaks)
+    {
+        if (t.ratchet > 1) setStepRatchet (t.step, t.ratchet);
+        if (t.ratio > 0)   setStepRatio   (t.step, t.ratio);
+    }
+
+    auto set = [this] (const char* id, float value)
+    {
+        if (auto* p = apvts.getParameter (id))
+            p->setValueNotifyingHost (p->convertTo0to1 (value));
+    };
+    set (kParamSeqRate, 1.0f);                          // 1/16
+    set (kParamSwing, setup.swing);
+    seqTransport.store (kTransportForward);
+
+    setSelectedScene (0);
+    loadSceneToKnobs (0);
+    setSeqOn (true);
 }
 
 void LoopSaboteurProcessor::randomizeEverything()
@@ -3173,42 +3256,192 @@ void LoopSaboteurProcessor::clearAllSteps()
     applyAutoFollowIfEnabled();
 }
 
-// v0.30 — single-level undo. Captures every per-step atomic into a
-// plain struct so the editor can offer "undo last destructive action".
-void LoopSaboteurProcessor::pushUndoSnapshot()
+// ----------------------------------------------------------------------------
+//  Undo / redo
+// ----------------------------------------------------------------------------
+
+// Calls fn on every undoable atomic, always in the same order.
+template <typename Fn>
+void LoopSaboteurProcessor::visitUndoState (Fn&& fn)
 {
-    auto& s = undoSnapshot;
-    s.seqLen = seqLength.load();
+    for (int i = 0; i < kNumScenes; ++i)
+    {
+        auto& s = scenes[i];
+        fn (s.divisionIdx); fn (s.lookbackIdx); fn (s.rateIdx); fn (s.judderCount);
+        fn (s.judderDivIdx); fn (s.pitchSt); fn (s.slideSt); fn (s.decay); fn (s.reverseChance);
+        fn (s.crunch); fn (s.crushRate); fn (s.mix); fn (s.chance); fn (s.drive); fn (s.tone);
+        fn (s.feedback); fn (s.tape); fn (s.ringMod); fn (s.varispeed); fn (s.stereo);
+        fn (s.stretch); fn (s.shimmer); fn (s.res); fn (s.fold); fn (s.gate); fn (s.smear);
+        fn (s.stutter); fn (s.chaos); fn (s.engineStage); fn (s.engineMix);
+        fn (s.engineIntensity); fn (s.interpMode); fn (s.crushAA); fn (s.crushMu);
+        fn (s.crushAll); fn (s.filterMode); fn (s.freqSplitMode); fn (s.freqSplitHz);
+        fn (s.stereoMode); fn (s.fxOnDryDrive); fn (s.fxOnDryTone); fn (s.fxOnDryRingMod);
+        fn (s.fxOnDryFold); fn (s.ringModQuant); fn (s.driveType); fn (s.foldTopology);
+        fn (s.shimmerOctave); fn (s.smearCharacter); fn (s.stutterWindow); fn (s.varispeedCurve);
+        fn (s.slideCurve); fn (s.reverseMode); fn (s.tapeMode); fn (s.ringModWave);
+        fn (s.chaosDistribution); fn (s.feedbackCharacter); fn (s.stretchMode);
+        fn (s.judderShape); fn (s.lookbackBehaviour); fn (s.decayCurve); fn (s.cageSilence);
+        fn (s.trimDb);
+        fn (sceneStored[i]); fn (scenePresetIdx[i]);
+
+        for (auto& l : lfos[i])
+        {
+            fn (l.shape); fn (l.rateIdx); fn (l.depth); fn (l.targetSlot); fn (l.crossTargetLfo);
+            fn (l.crossDepth); fn (l.sync); fn (l.attackMs); fn (l.holdMs); fn (l.decayMs);
+            fn (l.trigMode); fn (l.envFollowGain);
+        }
+    }
     for (int i = 0; i < kMaxSteps; ++i)
     {
-        s.steps[i]   = steps[i].load();
-        s.ratio[i]   = stepRatio[i].load();
-        s.freeze[i]  = stepFreezeHold[i].load();
-        s.ratchet[i] = stepRatchet[i].load();
-        s.mute[i]    = stepMute[i].load();
-        for (int k = 0; k < kNumLockableParams; ++k)
-            s.locks[i * kNumLockableParams + k] = stepParamLock[i * kNumLockableParams + k].load();
+        fn (steps[i]); fn (stepRatio[i]); fn (stepFreezeHold[i]); fn (stepRatchet[i]); fn (stepMute[i]);
     }
-    undoAvailable.store (true);
+    for (auto& lock : stepParamLock)
+        fn (lock);
+    fn (seqLength); fn (seqTransport); fn (engineVersion);
 }
 
-bool LoopSaboteurProcessor::popUndo()
+static bool isActParam (const juce::AudioProcessorParameter* p)
 {
-    if (! undoAvailable.load()) return false;
+    if (const auto* withId = dynamic_cast<const juce::AudioProcessorParameterWithID*> (p))
+        for (auto* id : kMirrorIds)
+            if (withId->paramID == id) return true;
+    return false;
+}
 
-    const auto& s = undoSnapshot;
-    seqLength.store (s.seqLen);
-    for (int i = 0; i < kMaxSteps; ++i)
+// Host parameters that undo must not touch.
+static bool isUndoableParam (const juce::AudioProcessorParameter* p)
+{
+    const auto* withId = dynamic_cast<const juce::AudioProcessorParameterWithID*> (p);
+    if (withId == nullptr) return false;
+    for (auto* id : { LoopSaboteurProcessor::kParamAct, LoopSaboteurProcessor::kParamSeqOn,
+                      LoopSaboteurProcessor::kParamBypass, LoopSaboteurProcessor::kParamFreeze })
+        if (withId->paramID == id) return false;
+    return true;
+}
+
+LoopSaboteurProcessor::UndoState LoopSaboteurProcessor::captureUndoState()
+{
+    UndoState u;
+    u.act = selectedScene.load();
+    u.values.reserve (undoBase.values.size() + 64);
+    visitUndoState ([&u] (auto& a) { u.values.push_back ((float) a.load()); });
+
+    // The knobs of the open Act are already covered by the Act itself, and
+    // change when another Act is opened, so only the global ones are kept.
+    for (auto* p : getParameters())
+        if (isUndoableParam (p) && ! isActParam (p))
+            u.values.push_back (p->getValue());
+    return u;
+}
+
+void LoopSaboteurProcessor::restoreUndoState (const UndoState& u)
+{
+    size_t i = 0;
+    visitUndoState ([&] (auto& a)
     {
-        steps[i]          .store (s.steps[i]);
-        stepRatio[i]      .store (s.ratio[i]);
-        stepFreezeHold[i] .store (s.freeze[i]);
-        stepRatchet[i]    .store (s.ratchet[i]);
-        stepMute[i]       .store (s.mute[i]);
-        for (int k = 0; k < kNumLockableParams; ++k)
-            stepParamLock[i * kNumLockableParams + k].store (s.locks[i * kNumLockableParams + k]);
+        using T = decltype (a.load());
+        if (i < u.values.size()) a.store ((T) u.values[i]);
+        ++i;
+    });
+    for (auto* p : getParameters())
+        if (isUndoableParam (p) && ! isActParam (p) && i < u.values.size())
+        {
+            const float v = u.values[i++];
+            if (p->getValue() != v) p->setValueNotifyingHost (v);
+        }
+
+    // Show the Act the edit was made in.
+    if (selectedScene.load() != u.act)
+        setSelectedScene (u.act);
+    loadSceneToKnobs (u.act);
+}
+
+void LoopSaboteurProcessor::clearUndo()
+{
+    undoSteps.clear();
+    redoSteps.clear();
+    undoBaseValid = undoPending = undoForced = false;
+}
+
+void LoopSaboteurProcessor::commitUndo()
+{
+    auto now = captureUndoState();
+    if (undoBaseValid && ! now.sameSoundAs (undoBase))
+    {
+        if ((int) undoSteps.size() >= kMaxUndoSteps)
+            undoSteps.erase (undoSteps.begin());
+        undoSteps.push_back (std::move (undoBase));
+        redoSteps.clear();
     }
-    undoAvailable.store (false);
+    undoBase = std::move (now);
+    undoBaseValid = true;
+    undoPending = undoForced = false;
+}
+
+void LoopSaboteurProcessor::undoCheckpoint()
+{
+    if (undoInvalidated.exchange (false)) clearUndo();
+    if (undoPending) commitUndo();
+    undoBase = captureUndoState();
+    undoBaseValid = undoForced = true;
+}
+
+void LoopSaboteurProcessor::updateUndo (bool userIsEditing, bool settled)
+{
+    if (undoInvalidated.exchange (false)) clearUndo();
+    if (actSyncPending.load()) return;                  // knobs still catching up
+
+    if (! undoBaseValid)
+    {
+        undoBase = captureUndoState();
+        undoBaseValid = true;
+        return;
+    }
+    if (undoPending)
+    {
+        if (settled) commitUndo();
+        return;
+    }
+    auto now = captureUndoState();
+    if (now.sameSoundAs (undoBase))
+    {
+        undoBase.act = now.act;                         // opening an Act is not an edit
+        return;
+    }
+    if (undoForced || userIsEditing)
+    {
+        undoPending = true;
+        if (settled) commitUndo();
+    }
+    else
+        undoBase = std::move (now);                     // automation
+}
+
+bool LoopSaboteurProcessor::undo()
+{
+    if (undoInvalidated.exchange (false)) clearUndo();
+    if (undoPending || undoForced) commitUndo();
+    if (undoSteps.empty()) return false;
+    auto target = std::move (undoSteps.back());
+    undoSteps.pop_back();
+    redoSteps.push_back (captureUndoState());
+    redoSteps.back().act = target.act;
+    restoreUndoState (target);
+    undoBase = captureUndoState();
+    return true;
+}
+
+bool LoopSaboteurProcessor::redo()
+{
+    if (undoInvalidated.exchange (false)) clearUndo();
+    if (undoPending || undoForced) commitUndo();
+    if (redoSteps.empty()) return false;
+    auto target = std::move (redoSteps.back());
+    redoSteps.pop_back();
+    undoSteps.push_back (captureUndoState());
+    undoSteps.back().act = target.act;
+    restoreUndoState (target);
+    undoBase = captureUndoState();
     return true;
 }
 
@@ -8096,12 +8329,13 @@ void LoopSaboteurProcessor::setStateInformation (const void* data, int sizeInByt
     // so the APVTS values we're loading don't stomp on the scene data
     // we're about to restore from XML (via parameterChanged writing
     // the incoming knob values into scenes[selectedScene]).
+    undoInvalidated.store (true);
     suppressAutoMirror.store (true);
     struct RestoreGuard
     {
-        std::atomic<bool>& flag;
-        ~RestoreGuard() { flag.store (false); }
-    } guard { suppressAutoMirror };
+        LoopSaboteurProcessor& p;
+        ~RestoreGuard() { p.suppressAutoMirror.store (false); p.undoInvalidated.store (true); }
+    } guard { *this };
 
     // Sessions from before 1.0 have no engineVer and keep their old sound.
     engineVersion.store (juce::jlimit (kEngineClassic, kEngineNew,

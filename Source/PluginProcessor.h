@@ -4,7 +4,9 @@
 #include <limits>
 #include "OutputStage.h"
 #include "DspBlocks.h"
+#include <cstring>
 #include <thread>
+#include <vector>
 
 // ============================================================================
 //  LoopSaboteurProcessor
@@ -387,10 +389,19 @@ public:
         int   judderShape       = 0;
         int   lookbackBehaviour = 0;
         int   decayCurve        = 0;
+        float trimDb            = 0.0f;   // level match, see FactoryPresets.h
     };
     static int              getNumActPresets() noexcept;
     static const ActPreset& getActPreset (int idx) noexcept;
     void applyActPreset (int sceneIdx, int presetIdx);
+    static const std::size_t kNumPresetTrims;                       // for the tests
+    static int findActPreset (const juce::String& name) noexcept;   // -1 if there is none
+
+    // Factory setups: eight Acts plus a pattern, loaded together.
+    static int          getNumSetups() noexcept;
+    static juce::String getSetupName (int idx);
+    static juce::String getSetupDescription (int idx);
+    void applySetup (int idx);
 
     // v0.38 — user-saved presets. These are .lpsbact files that live in
     // a per-user folder; on startup we scan the folder and merge them
@@ -607,24 +618,22 @@ public:
     int  getScenePresetIdx (int sceneIdx) const noexcept;
     void setScenePresetIdx (int sceneIdx, int presetIdx) noexcept;
 
-    // --- single-level undo for step grid ---------------------------------
-    // v0.30 — captures the entire sequencer grid state (steps, ratios,
-    // freeze holds, ratchets, mutes, p-locks, length) in one POD
-    // snapshot. Call pushUndoSnapshot() before any destructive bulk
-    // operation (clear all, randomize, etc.) and popUndo() to restore.
-    struct StepSnapshot
-    {
-        int   steps[kMaxSteps]        {};
-        int   ratio[kMaxSteps]        {};
-        bool  freeze[kMaxSteps]       {};
-        int   ratchet[kMaxSteps]      {};
-        bool  mute[kMaxSteps]         {};
-        float locks[kMaxSteps * kNumLockableParams] {};
-        int   seqLen                  = kDefaultSteps;
-    };
-    void pushUndoSnapshot();   // call BEFORE the destructive action
-    bool popUndo();            // returns true if restored, false if nothing to undo
-    bool hasUndo() const noexcept  { return undoAvailable.load(); }
+    // --- undo / redo -----------------------------------------------------
+    // Covers everything that shapes the sound: Acts, MODs, steps, p-locks,
+    // pattern length and the global knobs. Transport things (Sequencer On,
+    // Bypass, Freeze) and display preferences are left alone.
+    //
+    // The editor calls updateUndo() from its timer. A change made while the
+    // user is working in the plugin becomes one step; a change that arrives
+    // from host automation only moves the starting point for the next one.
+    // Message thread only.
+    static constexpr int kMaxUndoSteps = 100;
+    void undoCheckpoint();                              // call before a one-shot edit
+    void updateUndo (bool userIsEditing, bool settled);
+    bool undo();
+    bool redo();
+    bool canUndo() const noexcept { return ! undoSteps.empty(); }
+    bool canRedo() const noexcept { return ! redoSteps.empty(); }
 
     // --- debug instrumentation (v0.30) ----------------------------------
     // All read-only from the message thread; written by the audio thread.
@@ -1668,9 +1677,26 @@ private:
     // array of atomic floats. NaN means "no lock for this (step, slot)".
     std::atomic<float> stepParamLock[kMaxSteps * kNumLockableParams];
 
-    // v0.30 — single-level undo snapshot for the step grid.
-    StepSnapshot      undoSnapshot;
-    std::atomic<bool> undoAvailable { false };
+    // Undo history. Each entry is every undoable value as a flat list.
+    struct UndoState
+    {
+        int act = 0;                                    // which Act was open
+        std::vector<float> values;
+        bool sameSoundAs (const UndoState& o) const noexcept
+        {
+            return values.size() == o.values.size()
+                && std::memcmp (values.data(), o.values.data(), values.size() * sizeof (float)) == 0;
+        }
+    };
+    template <typename Fn> void visitUndoState (Fn&& fn);
+    UndoState captureUndoState();
+    void restoreUndoState (const UndoState&);
+    void clearUndo();
+    void commitUndo();
+    std::vector<UndoState> undoSteps, redoSteps;
+    UndoState undoBase;                                 // last committed state
+    bool undoBaseValid = false, undoPending = false, undoForced = false;
+    std::atomic<bool> undoInvalidated { false };        // a session was loaded, maybe on another thread
 
     // v0.30 — debug instrumentation (private atomics).
     std::atomic<float> dbgCpuWorstCase  { 0.0f };   // worst processBlock CPU fraction

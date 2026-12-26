@@ -1270,7 +1270,7 @@ private:
     // cluster (not the header row) and cycles through kNumPages =
     // A/B/C/D so the user can see it next to the step count.
     juce::TextButton  clearAllButton { "CLEAR" };
-    juce::TextButton  undoButton     { "UNDO" };
+    RightClickButton  undoButton;
     RightClickButton  randomizeButton;
     // v0.14 — four page buttons replace the single cycling button.
     // v0.31 — changed to RightClickButton to support page copy/paste menu.
@@ -1336,6 +1336,25 @@ private:
     void showKnobModAssignMenu (LabeledKnob& k);
     void applyLengthDelta (int delta);
     void pageChanged();
+
+    // Undo. See LoopSaboteurProcessor::updateUndo.
+    void doUndo (bool redoInstead);
+    void trackEdits();
+    void refreshAll();
+    struct EditWatcher : public juce::MouseListener
+    {
+        juce::uint32 lastTouchMs = 0, lastWheelMs = 0;
+        void touch() { lastTouchMs = juce::jmax (1u, juce::Time::getMillisecondCounter()); }
+        void mouseDown (const juce::MouseEvent&) override { touch(); }
+        void mouseDrag (const juce::MouseEvent&) override { touch(); }
+        void mouseUp   (const juce::MouseEvent&) override { touch(); }
+        void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails&) override
+        {
+            touch();
+            lastWheelMs = lastTouchMs;
+        }
+    };
+    EditWatcher editWatcher;
 
     void timerCallback() override;
 
