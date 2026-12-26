@@ -1,6 +1,6 @@
 # Loop Saboteur — Manual
 
-*A glitch / beat-slicer / buffer-destroyer for AU and VST3.*
+*A glitch / beat-slicer / buffer-destroyer for AU, VST3 and CLAP.*
 *Version 1.0.0.*
 
 ---
@@ -131,10 +131,29 @@ You have eight Act slots labelled **A** through **H**. Click a letter to load th
 
 **SEQ on.** Which Act fires is determined by the grid. Click a cell to stamp the currently-selected Act into that step. An empty step is silent. You can stamp different Acts onto different steps and the Acts themselves don't change — only which one happens to fire at each moment.
 
+### Switching Acts from MIDI and automation
+
+**Automation.** Act, Sequencer On and Bypass are host parameters, next to all the knobs. Add an automation lane for **Act** and draw the changes in. In Logic: show automation (A), then pick Loop Saboteur > Act from the lane's parameter menu. This works in every version of the plugin.
+
+**MIDI.** Send notes to the plugin to play the Acts like pads:
+
+| Note | Act |
+|---|---|
+| C1 to G1 (36 to 43) | A to H |
+| Program Change 1 to 8 | A to H |
+
+- **SEQ off:** the note selects that Act. It stays selected when you let go.
+- **SEQ on:** the held note also plays that Act over the pattern, on every step, until you let go. Good for punching in a fill.
+
+C1 here is note 36, as Logic and Ableton Live name it. Some hosts call it C2.
+
+**In Logic**, MIDI only reaches plugins of the "MIDI-controlled" kind, so the Mac version installs a second component, **Loop Saboteur MIDI**. Create a Software Instrument track, open its instrument slot, choose **AU MIDI-controlled Effects > AMFAS > Loop Saboteur MIDI**, then set the plugin's **Side Chain** menu (top right) to the audio track you want to cut up. The original audio track keeps playing too, so turn its output down or set it to No Output. In Ableton Live, Bitwig, Reaper and Cubase the normal plugin takes MIDI: route a MIDI track to it.
+
 ### The ACTS menu
 
 **I/O button** in the header opens a large menu covering:
 
+- **Load a setup** — fills all eight Acts and the step pattern in one go, and turns the sequencer on. Twelve to choose from. UNDO brings your own back.
 - **Load preset** — factory presets grouped by category, plus any user presets, plus per-Act save to user library.
 - **Save act X as user preset...** — names and saves the currently-selected Act as a reusable preset.
 - **Export / Import** — individual `.lpsbact` files per Act, or full 8-Act banks.
@@ -311,7 +330,7 @@ Several knobs add per-Act options to the right-click context menu, below the sta
 - **BITS / RATE** — Crunch engine options: **Anti-alias filter** on/off toggle, **Mu-law companding** on/off toggle, and an **Interpolation** radio (Linear / Drop-sample / Cubic). These are the same per-Act Engine settings found in Tools, surfaced here for quick access.
 - **DRIVE** — Drive type: **Tape** (tanh soft clip), **Tube** (biased tanh with asymmetry), **Diode** (hard clip), **Fuzz** (asymmetric overdrive).
 - **FOLD** — Fold shape: **Sine** (smooth sinusoidal fold), **Triangle** (sharper modular-arithmetic fold), **Asymmetric** (different up/down folding for even harmonics).
-- **SHIMMER** — Shimmer interval: **+1 Oct**, **+2 Oct**, **-1 Oct**, **+5th**, **+5th+Oct**.
+- **SHIMMER** — Shimmer interval: **+1 Oct**, **+2 Oct**, **-1 Oct**, **+5th**, **+5th+Oct**, and **Sparkle** (the bright, aliased Shimmer of earlier versions). In the Classic sound engine the first five are variations on Sparkle.
 - **SMEAR** — Smear character: **Blur** (even diffusion), **Diffuse** (irregular spread), **Freeze** (infinite hold).
 - **STUTTER** — Stutter window: **Fixed** (constant loop size), **Decaying** (shrinks 12% per cycle), **Growing** (expands 18% per cycle).
 - **VARISPEED** — Brake curve: **Linear** (steady deceleration), **Exponential** (fast initial slow-down), **Sudden** (holds speed then drops at 80%).
@@ -322,9 +341,9 @@ Several knobs add per-Act options to the right-click context menu, below the sta
 - **TAPE** �� Tape mode: **Classic** (balanced wow+flutter), **Wow Only** (low drift, no flutter), **Flutter Only** (high wobble, no drift), **Extreme** (both maxed).
 - **CHAOS** — Chaos distribution: **Uniform** (even random), **Gaussian** (bell curve, Box-Muller), **Drunk Walk** (Brownian wander), **Bipolar Snap** (binary mute/flip).
 - **FEEDBACK** — Feedback character: **Clean** (no colouring), **Filtered** (one-pole LP at 2 kHz), **Saturated** (tanh pre-clip), **Ducked** (sidechain envelope follower).
-- **STRETCH** — Stretch mode: **Standard** (0.75x grain), **Paulstretch** (0.95x near-freeze), **Spectral** (freeze above 50%), **Formant** (preserves vocal character).
+- **STRETCH** — Stretch mode: **Standard** (0.75x grain), **Deep** (0.95x, near-freeze), **Freeze** (holds still above 50%), **Tight** (short grains, keeps vocals and drums defined).
 - **JUDDER** — Judder shape: **Even** (fixed intervals), **Accelerating** (machine-gun ramp), **Decelerating** (bouncing ball), **Random** (jittered timing).
-- **LOOKBACK** — Lookback behaviour: **Fixed** (exact window), **Jittered** (random offset per slice for subtle variation), **Quantised** (snap to nearest beat for rhythmic coherence).
+- **LOOKBACK** — Lookback behaviour: **Fixed** (exact window), **Jittered** (random offset per slice for subtle variation), **Quantised** (snap to nearest beat for rhythmic coherence), **Hits** (moves the start to the nearest drum hit or note, so slices begin on the attack even when the playing is not exactly on the grid. If there is no hit nearby it behaves like Fixed).
 - **DECAY** — Decay curve: **Linear** (straight line fade), **Exponential** (fast drop, slow tail), **Logarithmic** (sustains then drops), **Gate** (instant cut, no fade).
 - **PITCH** — Fine-tune mode toggle (switches to cents resolution).
 
@@ -575,6 +594,12 @@ all eight Acts.
   clear) to disk so every new plugin instance starts with your
   preferred settings.
 
+- **Sound Engine** — **New** or **Classic**. New has tighter slice starts
+  (attacks are kept), a smooth Tone filter that opens all the way, cleaner
+  Drive, Fold and Ring Mod, and a Shimmer that is really pitched. Sessions
+  made with versions before 1.0 open in Classic and sound as they did. Switch
+  them to New whenever you like; UNDO switches back.
+
 ### PER-ACT view (A..H)
 
 Two columns. Everything here is per-Act — switching tabs reads the
@@ -620,7 +645,7 @@ edit.
   clean separation without excessive bleed between bands. Great for
   keeping low-end clean while glitching the highs, or vice versa.
 
-**Stereo / FX on Dry / Ring Mod** (right column)
+**Stereo / FX on Dry / Ring Mod / Act Level** (right column)
 
 - **Stereo mode** — Random / Ping-Pong / Auto-Pan / Haas. Haas uses a short delay (up to ~35 ms) on one channel to create a wide stereo image from mono material.
 - **FX on Dry** — apply Drive / Tone / Ring Mod / Fold to the dry path
@@ -632,6 +657,9 @@ edit.
   scale is active, the ring-mod frequency snaps to scale degrees. A
   footer line in the panel reminds you the scale itself is set in
   GLOBAL → Scale Quantise.
+- **Act Level** — trims this Act's slices by up to 24 dB either way, so a
+  heavily distorted Act does not jump out. Factory presets come level-matched.
+  Double-click for 0 dB.
 
 ---
 
@@ -726,9 +754,26 @@ behaviour, etc.) along with the knob values and MODs.
 
 ## Presets
 
-The plugin ships with 19 factory presets: Jungle Stretch, 2am Trippy, Rubber Ducky, Whip It, Night Owl, Digital After All, Trash Can Sinatra, Snare Roll, Pad Stabber, Satan's Organ, aye but gently, Roll Down, Cage 4'33", A Little Crispy, Pretty Machine, Seek Out Space, Cup Fungus, Pattern Gap Handler, and Loopbreaker.
+The plugin ships with 73 Act presets and 12 setups.
 
-Factory presets save MOD assignments as well as knob values (Pretty Machine and Loopbreaker ship with active LFOs; the rest ship with MODs off but preserve whatever you have when you save over them from your Acts).
+| Category | What is in it |
+|---|---|
+| **Originals** | The 19 presets from earlier versions |
+| **Chops** | The loop, rearranged. Several leave the kick or the bass alone |
+| **Rolls** | Repeats: straight, triplet, speeding up, slowing down, climbing |
+| **Drops** | Tape stops, brakes and pitch dives |
+| **Reverse** | Backwards slices and rewinds |
+| **Pitch** | Transposed, arpeggiated and doubled |
+| **Space** | Washes, echoes and width |
+| **Dirt** | Distortion, folding, bit-crushing |
+| **Lo-fi** | Vinyl, cassette, phone, radio, VHS |
+| **Movement** | Presets built on the MODs |
+
+A **setup** is eight Acts and a pattern that belong together. Load one from the ACTS menu, then swap Acts or move steps to make it yours.
+
+The Originals are: Jungle Stretch, 2am Trippy, Rubber Ducky, Whip It, Night Owl, Digital After All, Trash Can Sinatra, Snare Roll, Pad Stabber, Satan's Organ, aye but gently, Roll Down, Cage 4'33", A Little Crispy, Pretty Machine, Seek Out Space, Cup Fungus, Pattern Gap Handler, and Loopbreaker.
+
+Presets carry their MODs as well as knob values. Loading one replaces the MODs of that Act.
 
 ### Preset browser
 
@@ -746,10 +791,21 @@ To create a category, just type a name in the Category field when saving — a s
 
 ---
 
+## Undo
+
+**UNDO** in the sequencer header steps back through up to 100 changes: knob moves, steps, p-locks, MODs, Tools settings, presets, setups and Randomise. Right-click it to redo. Undoing a knob move opens the Act it was made in.
+
+Knob moves that come from host automation are not undo steps. Loading a session clears the history.
+
+---
+
 ## Keyboard shortcuts
 
 | Where | Shortcut | Action |
 |---|---|---|
+| Plugin window | Cmd+Z / Ctrl+Z | Undo |
+| Plugin window | Cmd+Shift+Z / Ctrl+Shift+Z | Redo |
+| UNDO button | Right-click | Redo |
 | Step cell | Left-click | Stamp current Act |
 | Step cell | Right-click | Step context menu |
 | Act button (A-H) | Right-click | Act context menu (clear, copy, paste) |
@@ -761,7 +817,6 @@ To create a category, just type a name in the Category field when saving — a s
 | Knob | Shift+drag | Fine adjust |
 | Knob | Double-click | Reset to default |
 | Knob | Right-click | MOD assign + per-knob options menu |
-| Anywhere | Cmd+Z / Ctrl+Z | Undo last destructive step-grid op (clear, randomise, pattern) |
 | Anywhere | Escape | Close MOD / Tools overlay if open |
 | Help button | Click `?` in header | Quick Keys cheatsheet popover (scrollable) |
 
