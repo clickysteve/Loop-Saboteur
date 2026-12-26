@@ -45,12 +45,14 @@ jobs:
         run: ctest --test-dir build --output-on-failure -j 2
       # The build copies both Audio Units to ~/Library/Audio/Plug-Ins/Components.
       - name: auval
+        if: success() || failure()
         run: |
           killall -9 AudioComponentRegistrar || true
           sleep 5
           auval -v aufx Lpsb Amfs
           auval -v aumf Lpsm Amfs
       - name: pluginval (AU and VST3)
+        if: success() || failure()
         run: |
           curl -fsSL -o pluginval.zip "https://github.com/Tracktion/pluginval/releases/download/$PLUGINVAL_VERSION/pluginval_macOS.zip"
           unzip -q pluginval.zip
@@ -70,5 +72,5 @@ jobs:
         shell: bash
         run: |
           curl -fsSL -o pluginval.zip "https://github.com/Tracktion/pluginval/releases/download/$PLUGINVAL_VERSION/pluginval_Windows.zip"
-          unzip -q pluginval.zip
+          7z x -y pluginval.zip > /dev/null
           ./pluginval.exe --strictness-level 8 --validate "build/LoopSaboteur_artefacts/Release/VST3/Loop Saboteur.vst3"

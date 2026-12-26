@@ -207,6 +207,7 @@ endif()
 if(LOOPSAB_TESTS)
     enable_testing()
     add_executable(LoopSaboteurTests Tests/EngineTests.cpp)
+    target_compile_features(LoopSaboteurTests PRIVATE cxx_std_17)
     target_include_directories(LoopSaboteurTests
         PRIVATE Source $<TARGET_PROPERTY:LoopSaboteur,INCLUDE_DIRECTORIES>)
     target_compile_definitions(LoopSaboteurTests
