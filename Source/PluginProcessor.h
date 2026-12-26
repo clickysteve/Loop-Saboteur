@@ -3,6 +3,8 @@
 #include <JuceHeader.h>
 #include <limits>
 #include "OutputStage.h"
+#include "DspBlocks.h"
+#include <thread>
 
 // ============================================================================
 //  LoopSaboteurProcessor
@@ -44,7 +46,8 @@
 //      freeze momentary mode) serialised alongside APVTS state
 // ============================================================================
 class LoopSaboteurProcessor : public juce::AudioProcessor,
-                              public juce::AudioProcessorValueTreeState::Listener
+                              public juce::AudioProcessorValueTreeState::Listener,
+                              private juce::Timer
 {
 public:
     LoopSaboteurProcessor();
@@ -70,7 +73,8 @@ public:
 
     const juce::String getName() const override            { return JucePlugin_Name; }
 
-    bool acceptsMidi() const override                      { return false; }
+    bool acceptsMidi() const override                      { return true; }
+    juce::AudioProcessorParameter* getBypassParameter() const override;
     bool producesMidi() const override                     { return false; }
     bool isMidiEffect() const override                     { return false; }
     // v0.9.1 — infinite tail so the DAW never stops calling processBlock
@@ -186,6 +190,10 @@ public:
         int   judderShape       = 0;  // loopsab::JudderShape (Even default)
         int   lookbackBehaviour = 0;  // loopsab::LookbackBehaviour (Fixed default)
         int   decayCurve        = 0;  // loopsab::DecayCurve (Linear default)
+
+        // Output trim for this Act's slices, in dB. Set by presets so they
+        // land at matched loudness; editable in Settings > ENGINE.
+        float trimDb            = 0.0f;
     };
 
     // One scene = one stored ShapingParams snapshot, but held as
@@ -273,6 +281,7 @@ public:
 
         // v0.7.0 — Cage 4'33" easter egg: when true, output is zeroed.
         std::atomic<bool>  cageSilence       { false };
+        std::atomic<float> trimDb            { 0.0f };
     };
 
     // Editor-thread API for scene + grid management. These are
@@ -554,11 +563,37 @@ public:
 
     void setSeqLength      (int newLength);
     int  getSeqLength      () const noexcept     { return seqLength.load(); }
+    // These three are host parameters, so clicks in the editor are recorded as
+    // automation. Call them from the message thread only.
     void setSeqOn          (bool on);
     bool isSeqOn           () const noexcept     { return seqOn.load(); }
-    void setMasterBypass   (bool b) noexcept     { masterBypass.store (b); }
+    void setMasterBypass   (bool b);
     bool isMasterBypassed  () const noexcept     { return masterBypass.load(); }
     void setSelectedScene  (int sceneIdx);
+
+    // --- sound engine version ---------------------------------------------
+    // 1 = Classic, exactly as sessions made before v1.0 sounded.
+    // 2 = New: clean slice edges, full-range filter, oversampled Drive and
+    //     Fold, FX on Dry that follow the playing Act.
+    // Saved with the session; sessions without the field load as Classic.
+    static constexpr int kEngineClassic = 1;
+    static constexpr int kEngineNew     = 2;
+    int  getEngineVersion() const noexcept { return engineVersion.load(); }
+    void setEngineVersion (int v) noexcept;
+
+    float getActTrimDb (int act) const noexcept
+    {
+        return (act < 0 || act >= kNumScenes) ? 0.0f : scenes[act].trimDb.load();
+    }
+    void  setActTrimDb (int act, float db) noexcept
+    {
+        if (act < 0 || act >= kNumScenes) return;
+        scenes[act].trimDb.store (juce::jlimit (-24.0f, 24.0f, db));
+        sceneStored[act].store (true);
+    }
+
+    // MIDI: C1..G1 (notes 36..43) and program changes 0..7 pick Acts A..H.
+    static constexpr int kMidiActBaseNote = 36;
     int  getSelectedScene  () const noexcept     { return selectedScene.load(); }
     int  getCurrentPlayingStep () const noexcept { return currentPlayingStep.load(); }
     bool isSceneStored     (int sceneIdx) const noexcept;
@@ -1465,6 +1500,11 @@ public:
     // 0.5 = straight, 0.667 = triplet feel, 0.75 = dotted-eighth.
     static constexpr const char* kParamSwing    = "swing";
 
+    // Host-automatable performance controls.
+    static constexpr const char* kParamAct      = "act";
+    static constexpr const char* kParamSeqOn    = "seqon";
+    static constexpr const char* kParamBypass   = "bypass";
+
 
 private:
     // ------- tuning constants --------------------------------------------
@@ -1618,6 +1658,7 @@ private:
         double         samplesPerQ   = 0.0;   // snapshot for fireVoice
         int            sceneIdx      = -1;    // v0.41 — Act stamp for engine bake
         double         subDurationQ  = 0.0;   // v0.44 — ratchet sub-fire duration (quarters)
+        int            reversed      = -1;    // engine 2: direction of the first hit, -1 = roll again
         double         sliceStartPos = 0.0;   // v0.44 — captured buffer position from first fire
         bool           hasSlicePos   = false;  // v0.44 — true when sliceStartPos is valid
     };
@@ -1689,7 +1730,8 @@ private:
     // sample. The delay buffer is sized to the maximum lookahead at
     // prepareToPlay so we never have to reallocate during runtime.
     std::atomic<int>   lookaheadMs       { 0 };
-    std::atomic<int>   lookaheadSamples  { 0 };
+    std::atomic<int>   lookaheadSamples  { 0 };   // requested
+    int                lookaheadActive   = 0;     // audio thread: in use
     juce::AudioBuffer<float> lookaheadBuffer;
     int                lookaheadBufferSize = 0;
     int                lookaheadWritePos   = 0;
@@ -1806,6 +1848,13 @@ private:
         float  aaR           = 0.0f;
 
         void reset() { sampleCounter = 0; held[0] = held[1] = aaL = aaR = 0.0f; }
+    };
+
+    // Which effects run on the whole stream instead of only on slices.
+    struct GfxFlags
+    {
+        bool crush = false, drive = false, tone = false, ringMod = false, fold = false, ringQuant = false;
+        bool any() const noexcept { return crush || drive || tone || ringMod || fold; }
     };
 
     // --- monophonic playback voice ---------------------------------------
@@ -2016,9 +2065,87 @@ private:
         double judderOldRate        = 1.0;
         float  judderOldGain        = 1.0f;  // currentGain before decay step
 
+        // --- sound engine 2 ----------------------------------------------
+        int    fadeSamples   = 96;      // ~2 ms edge, set at fire
+        int    fadeInPos     = 0;
+        int    releasePos    = 0;
+        bool   releasing     = false;
+        bool   reversed      = false;
+        double sliceBasePos  = 0.0;     // oldest sample of the slice, before reversing
+        float  mixDry        = 1.0f;    // gains for the dry and slice signals at full envelope
+        float  mixWet        = 0.0f;
+        float  trimGain      = 1.0f;
+        double ringModFreq   = 100.0;
+        float  gateDecayCoeff = 1.0f;
+        float  xoverCoeff    = 0.1f;
+        double shimmerPhase  = 0.0;
+        GfxFlags gfx;
+        loopsab::ToneFilter    toneFilter;
+        loopsab::DriveShape    driveShape;
+        loopsab::FoldShape     foldShape;
+        loopsab::Oversampler4x osDrive[2], osFold[2];
+
     };
 
     PlaybackVoice voice;
+    PlaybackVoice tailVoice;   // engine 2: the replaced slice, fading out under the new one
+
+    std::atomic<int> engineVersion { kEngineNew };
+    bool engineV2 = true;      // audio-thread copy, latched once per block
+
+    // Engine 2 FX on Dry. Settings come from the Act that is playing.
+    struct GlobalFxState
+    {
+        ShapingParams p;
+        GfxFlags on;
+        float rampDrive = 0.0f, rampTone = 0.0f, rampRing = 0.0f, rampFold = 0.0f, rampCrush = 0.0f;
+        float blend = 0.0f;              // 0 = normal mix path, 1 = FX on Dry path
+        float mix = 0.0f;                // smoothed MIX x GLOBAL MIX
+        float drive = 0.0f, fold = 0.0f, ring = 0.0f, tone = 0.5f, res = 0.0f;
+        double ringFreq = 100.0, ringPhase = 0.0;
+        int   countdown = 0, act = -2, step = -1;
+        loopsab::ToneFilter toneFilter;
+        loopsab::DriveShape driveShape;
+        loopsab::FoldShape  foldShape;
+        loopsab::Oversampler4x osDrive[2], osFold[2];
+        CrushState crush;
+    };
+    GlobalFxState gfxState;
+    void updateGlobalFx (const GfxFlags& flags, int act, int step) noexcept;
+    void processGlobalFx (float& l, float& r) noexcept;
+
+    loopsab::OnsetTracker onsets;
+
+    // MODs tick at control rate.
+    static constexpr int kLfoTickSamples = 16;
+    int lfoSamplesPending = kLfoTickSamples;
+    int lfoLastAct = -1;
+
+    float bypassGain  = 1.0f;     // 1 = processing, 0 = fully bypassed
+    bool  bypassCleared = false;
+    bool  frozenNow   = false;
+    int   lastEngineAct = -1;     // Act whose output stage is in use
+    float limiterHold = 0.0f;     // recent dry peak, so untouched audio is never limited
+    float smearSend = 0.0f, smearSendTarget = 0.0f;
+    float smearMixTarget = 0.0f, smearMixNow = 0.0f;
+    int   smearModeBaked = 0;
+    std::atomic<int>  nonFiniteResets { 0 };
+
+    // MIDI, audio thread only.
+    int midiHeldMask = 0;         // bit per held Act key
+    int midiHeldAct  = -1;        // last key held, -1 = none
+    void handleMidi (const juce::MidiMessage& m) noexcept;
+
+    // Act changes can arrive on the audio thread (MIDI, automation). The knobs
+    // can only be moved on the message thread, so until the timer has done it
+    // the audio thread reads the Act's stored values directly.
+    std::atomic<bool> actSyncPending { false };
+    std::atomic<int>  actParamToHost { -1 };
+    void requestAct (int act) noexcept;
+    void timerCallback() override;
+    std::atomic<std::thread::id> hostParamWriter { std::thread::id() };
+    void setHostParam (const char* id, float value, bool asGesture);
+    void syncHostParamsFromState();
 
     // SMEAR delay line — short stereo buffer that the voice output
     // bleeds into with feedback, producing a blurred/washy haze
@@ -2045,7 +2172,17 @@ private:
     int   wrappedBufferIndex (double pos) const noexcept;
     float readBufferInterp (int channel, double pos) const noexcept;             // legacy: uses global interpMode
     float readBufferInterp (int channel, double pos, int interp) const noexcept; // v0.41: per-voice
-    void fireVoice (const ShapingParams& params, double samplesPerQuarter, int sourceSceneIdx = -1, double durationOverrideQ = 0.0, double slicePosOverride = -1.0);
+    void fireVoice (const ShapingParams& params, double samplesPerQuarter, int sourceSceneIdx = -1,
+                    double durationOverrideQ = 0.0, double slicePosOverride = -1.0, int forceReverse = -1);
+    void renderVoice (PlaybackVoice& v, const GfxFlags& gfx, int numChannels, bool frozen, float& outL, float& outR);
+    void addPitchedShimmer (PlaybackVoice& v, int numChannels, bool frozen, float& l, float& r) noexcept;
+    void releaseVoice() noexcept;               // stop the current slice without a click
+    double behindWriteHead (double pos, bool frozen) const noexcept;
+    double ringModHz (float amount, bool quantise) const noexcept;
+    void tickLfos (int numElapsed, double samplePpq, bool isPlaying, int activeAct) noexcept;
+    void applyModOffsets (ShapingParams& p) const noexcept;
+    ShapingParams paramsForSelected() const;    // knobs, or the stored Act while a switch is pending
+    void resetDspState() noexcept;              // clears every tail and filter
     void applyCrunch (float& l, float& r, float bitAmount, float rateAmount, CrushState& cs);              // legacy: globals
     void applyCrunch (float& l, float& r, float bitAmount, float rateAmount, CrushState& cs,
                       bool useAA, bool useMu);                                                              // v0.41

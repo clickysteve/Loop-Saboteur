@@ -1020,6 +1020,7 @@ enum ShimmerOctave
     kShimmerDown1,     // -1 octave
     kShimmerFifth,     // +7 semitones (perfect fifth)
     kShimmerFifthOct,  // +7 and +12 (dual: fifth + octave)
+    kShimmerSparkle,   // aliased high-frequency residual (the pre-1.0 Shimmer)
     kNumShimmerOctaves
 };
 
@@ -1032,6 +1033,7 @@ inline const char* shimmerShortName (int m) noexcept
         case kShimmerDown1:    return "-1 Oct";
         case kShimmerFifth:    return "+5th";
         case kShimmerFifthOct: return "+5th/Oct";
+        case kShimmerSparkle:  return "Sparkle";
         default:               return "?";
     }
 }
@@ -1045,6 +1047,7 @@ inline const char* shimmerDescription (int m) noexcept
         case kShimmerDown1:    return "octave down — subharmonic wash";
         case kShimmerFifth:    return "perfect fifth — organ-like";
         case kShimmerFifthOct: return "fifth + octave — full chord";
+        case kShimmerSparkle:  return "digital glitter — the original Shimmer";
         default:               return "";
     }
 }
@@ -1381,9 +1384,9 @@ inline const char* stretchShortName (int m) noexcept
     switch (m)
     {
         case kStretchStandard:    return "Standard";
-        case kStretchPaulstretch: return "Paulstretch";
-        case kStretchSpectral:    return "Spectral";
-        case kStretchFormant:     return "Formant";
+        case kStretchPaulstretch: return "Deep";
+        case kStretchSpectral:    return "Freeze";
+        case kStretchFormant:     return "Tight";
         default:                  return "?";
     }
 }
@@ -1393,9 +1396,9 @@ inline const char* stretchDescription (int m) noexcept
     switch (m)
     {
         case kStretchStandard:    return "default — overlapping grains";
-        case kStretchPaulstretch: return "massive overlap — frozen texture";
-        case kStretchSpectral:    return "FFT freeze — holds spectrum";
-        case kStretchFormant:     return "preserves vocal character";
+        case kStretchPaulstretch: return "nearly stopped, blurred grains";
+        case kStretchSpectral:    return "holds one moment above 50%";
+        case kStretchFormant:     return "short grains, keeps attacks and speech clear";
         default:                  return "";
     }
 }
@@ -1444,6 +1447,7 @@ enum LookbackBehaviour
     kLookbackFixed = 0,      // default — exact lookback window
     kLookbackJittered,       // small random offset each slice
     kLookbackQuantised,      // snap to nearest beat boundary
+    kLookbackTransient,      // snap to the nearest detected hit
     kNumLookbackBehaviours
 };
 
@@ -1454,6 +1458,7 @@ inline const char* lookbackShortName (int m) noexcept
         case kLookbackFixed:     return "Fixed";
         case kLookbackJittered:  return "Jittered";
         case kLookbackQuantised: return "Quantised";
+        case kLookbackTransient: return "Hits";
         default:                 return "?";
     }
 }
@@ -1465,6 +1470,7 @@ inline const char* lookbackDescription (int m) noexcept
         case kLookbackFixed:     return "default — exact lookback window";
         case kLookbackJittered:  return "random offset per slice — subtle variation";
         case kLookbackQuantised: return "snap to nearest beat — rhythmic coherence";
+        case kLookbackTransient: return "start on the nearest drum hit";
         default:                 return "";
     }
 }

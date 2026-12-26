@@ -1,6 +1,9 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
 #include <chrono>
+#include <cstring>
+
+using namespace loopsab;
 
 // ============================================================================
 //  Grid-locked breakbeat chopper. See PluginProcessor.h for the overall shape.
@@ -44,6 +47,19 @@ namespace
             return -threshold - range * (over / (range + over));
         }
         return x;
+    }
+
+    // Engine 2 version. `clean` is the recent peak of the untouched input: audio
+    // the plugin has not changed passes through exactly, however hot it is.
+    inline float softLimitAbove (float x, float clean) noexcept
+    {
+        constexpr float range = 0.1f;
+        const float threshold = juce::jmax (0.9f, clean);
+        const float a = std::abs (x);
+        if (a <= threshold) return x;
+        const float over = a - threshold;
+        const float y = threshold + range * (over / (range + over));
+        return x < 0.0f ? -y : y;
     }
 
     // Division choice strings, in order. Keep the index enum-ish so
@@ -718,6 +734,16 @@ LoopSaboteurProcessor::createParameterLayout()
                 return juce::String ((int) std::round (v * 100.0f)) + "%";
             })));
 
+    // Performance controls a host can automate. Added in 1.0, hence the
+    // version hint: Audio Units must append new parameters after old ones.
+    layout.add (std::make_unique<APC>(
+        juce::ParameterID { kParamAct, 3 }, "Act",
+        juce::StringArray { "A", "B", "C", "D", "E", "F", "G", "H" }, 0));
+    layout.add (std::make_unique<APB>(
+        juce::ParameterID { kParamSeqOn, 3 }, "Sequencer On", false));
+    layout.add (std::make_unique<APB>(
+        juce::ParameterID { kParamBypass, 3 }, "Bypass", false));
+
     return layout;
 }
 
@@ -782,7 +808,7 @@ namespace
     // serialized — don't reorder without bumping the save-file format
     // or adding name-based translation in setStateInformation.
     struct LockableEntry { const char* id; };
-    static const LockableEntry kLockable[] = {
+    static constexpr LockableEntry kLockable[] = {
         { LoopSaboteurProcessor::kParamDivision },
         { LoopSaboteurProcessor::kParamLookback },
         { LoopSaboteurProcessor::kParamRate     },
@@ -816,6 +842,59 @@ namespace
     static_assert ((int) (sizeof(kLockable) / sizeof(kLockable[0]))
                        == LoopSaboteurProcessor::kNumLockableParams,
                    "kLockable must match kNumLockableParams");
+
+    // Slot numbers resolved at compile time, so the audio thread never does a
+    // string lookup.
+    constexpr bool sameId (const char* a, const char* b) noexcept
+    {
+        while (*a != 0 && *a == *b) { ++a; ++b; }
+        return *a == *b;
+    }
+    constexpr int lockSlot (const char* id) noexcept
+    {
+        for (int i = 0; i < (int) (sizeof (kLockable) / sizeof (kLockable[0])); ++i)
+            if (sameId (kLockable[i].id, id))
+                return i;
+        return -1;
+    }
+
+    using LSP = LoopSaboteurProcessor;
+    struct FloatField { int slot; float LSP::ShapingParams::* field; float lo, hi, modLo, modHi; };
+    struct IntField   { int slot; int   LSP::ShapingParams::* field; int lo, hi; };
+
+    static constexpr FloatField kFloatFields[] = {
+        { lockSlot (LSP::kParamPitch),     &LSP::ShapingParams::pitchSt,       -24.0f, 24.0f, -48.0f, 48.0f },
+        { lockSlot (LSP::kParamSlide),     &LSP::ShapingParams::slideSt,       -12.0f, 12.0f, -24.0f, 24.0f },
+        { lockSlot (LSP::kParamDecay),     &LSP::ShapingParams::decay,           0.0f, 1.0f,    0.0f, 1.0f },
+        { lockSlot (LSP::kParamReverse),   &LSP::ShapingParams::reverseChance,   0.0f, 1.0f,    0.0f, 1.0f },
+        { lockSlot (LSP::kParamCrunch),    &LSP::ShapingParams::crunch,          0.0f, 1.0f,    0.0f, 1.0f },
+        { lockSlot (LSP::kParamCrushRate), &LSP::ShapingParams::crushRate,       0.0f, 1.0f,    0.0f, 1.0f },
+        { lockSlot (LSP::kParamMix),       &LSP::ShapingParams::mix,             0.0f, 1.0f,    0.0f, 1.0f },
+        { lockSlot (LSP::kParamDrive),     &LSP::ShapingParams::drive,           0.0f, 1.0f,    0.0f, 1.0f },
+        { lockSlot (LSP::kParamTone),      &LSP::ShapingParams::tone,            0.0f, 1.0f,    0.0f, 1.0f },
+        { lockSlot (LSP::kParamFeedback),  &LSP::ShapingParams::feedback,        0.0f, 0.95f,   0.0f, 1.0f },
+        { lockSlot (LSP::kParamTape),      &LSP::ShapingParams::tape,            0.0f, 1.0f,    0.0f, 1.0f },
+        { lockSlot (LSP::kParamRingMod),   &LSP::ShapingParams::ringMod,         0.0f, 1.0f,    0.0f, 1.0f },
+        { lockSlot (LSP::kParamVarispeed), &LSP::ShapingParams::varispeed,       0.0f, 1.0f,    0.0f, 1.0f },
+        { lockSlot (LSP::kParamStereo),    &LSP::ShapingParams::stereo,          0.0f, 1.0f,    0.0f, 1.0f },
+        { lockSlot (LSP::kParamStretch),   &LSP::ShapingParams::stretch,         0.0f, 1.0f,    0.0f, 1.0f },
+        { lockSlot (LSP::kParamShimmer),   &LSP::ShapingParams::shimmer,         0.0f, 1.0f,    0.0f, 1.0f },
+        { lockSlot (LSP::kParamRes),       &LSP::ShapingParams::res,             0.0f, 0.98f,   0.0f, 1.0f },
+        { lockSlot (LSP::kParamFold),      &LSP::ShapingParams::fold,            0.0f, 1.0f,    0.0f, 1.0f },
+        { lockSlot (LSP::kParamGate),      &LSP::ShapingParams::gate,           -1.0f, 1.0f,   -1.0f, 1.0f },
+        { lockSlot (LSP::kParamSmear),     &LSP::ShapingParams::smear,           0.0f, 1.0f,    0.0f, 1.0f },
+        { lockSlot (LSP::kParamStutter),   &LSP::ShapingParams::stutter,         0.0f, 1.0f,    0.0f, 1.0f },
+        { lockSlot (LSP::kParamChaos),     &LSP::ShapingParams::chaos,           0.0f, 1.0f,    0.0f, 1.0f },
+        { lockSlot (LSP::kParamGlobalMix), &LSP::ShapingParams::globalMix,       0.0f, 1.0f,    0.0f, 1.0f },
+    };
+    static constexpr IntField kIntFields[] = {
+        { lockSlot (LSP::kParamDivision),  &LSP::ShapingParams::divisionIdx,  0, 16 },
+        { lockSlot (LSP::kParamLookback),  &LSP::ShapingParams::lookbackIdx,  0, 16 },
+        { lockSlot (LSP::kParamRate),      &LSP::ShapingParams::rateIdx,      0, 8 },
+        { lockSlot (LSP::kParamJudder),    &LSP::ShapingParams::judderCount,  1, LSP::kMaxJudder },
+        { lockSlot (LSP::kParamJudderDiv), &LSP::ShapingParams::judderDivIdx, 0, 16 },
+    };
+    static constexpr int kChanceSlot    = lockSlot (LSP::kParamChance);
 }
 
 void LoopSaboteurProcessor::getRatioNM (int ratioIdx, int& n, int& m) noexcept
@@ -976,7 +1055,7 @@ LoopSaboteurProcessor::LoopSaboteurProcessor()
     pCrushRate = apvts.getRawParameterValue (kParamCrushRate);
     pMix       = apvts.getRawParameterValue (kParamMix);
     pGlobalMix = apvts.getRawParameterValue (kParamGlobalMix);
-    globalMixLockSlot = lockableIndexForId (kParamGlobalMix);
+    globalMixLockSlot = lockSlot (kParamGlobalMix);
     pFreeze    = apvts.getRawParameterValue (kParamFreeze);
     pSeqRate   = apvts.getRawParameterValue (kParamSeqRate);
     pDrive     = apvts.getRawParameterValue (kParamDrive);
@@ -1040,10 +1119,16 @@ LoopSaboteurProcessor::LoopSaboteurProcessor()
     };
     for (auto* id : kMirrorIds)
         apvts.addParameterListener (id, this);
+    for (auto* id : { kParamAct, kParamSeqOn, kParamBypass })
+        apvts.addParameterListener (id, this);
+
+    startTimerHz (30);
 }
 
 LoopSaboteurProcessor::~LoopSaboteurProcessor()
 {
+    stopTimer();
+
     // Unregister the APVTS listener so lingering callbacks can't
     // reach a half-destructed processor. Mirror the list in the ctor.
     static const char* const kMirrorIds[] = {
@@ -1055,6 +1140,8 @@ LoopSaboteurProcessor::~LoopSaboteurProcessor()
     };
     for (auto* id : kMirrorIds)
         apvts.removeParameterListener (id, this);
+    for (auto* id : { kParamAct, kParamSeqOn, kParamBypass })
+        apvts.removeParameterListener (id, this);
 }
 
 // v0.10 — mirror any knob change into the currently-selected Act's
@@ -1065,6 +1152,21 @@ LoopSaboteurProcessor::~LoopSaboteurProcessor()
 // touch atomics.
 void LoopSaboteurProcessor::parameterChanged (const juce::String& paramId, float newValue)
 {
+    if (paramId == kParamAct || paramId == kParamSeqOn || paramId == kParamBypass)
+    {
+        // Ignore the echo of values we are pushing to the host ourselves.
+        if (hostParamWriter.load() == std::this_thread::get_id()) return;
+
+        if      (paramId == kParamAct)    requestAct ((int) std::round (newValue));
+        else if (paramId == kParamBypass) masterBypass.store (newValue >= 0.5f);
+        else
+        {
+            seqOn.store (newValue >= 0.5f);
+            if (newValue < 0.5f) currentPlayingStep.store (-1);
+        }
+        return;
+    }
+
     if (suppressAutoMirror.load()) return;
 
     const int sel = selectedScene.load();
@@ -1265,10 +1367,39 @@ bool LoopSaboteurProcessor::isSceneStored (int sceneIdx) const noexcept
 // so freehand firing went dead and it LOOKED like the plugin was
 // broken. Using real audible defaults keeps non-seq mode alive.
 // Clears sceneStored[] so the Act-button tint drops back to "default".
+// Engine, character and FX on Dry settings back to a new instance's values.
+static void resetActCharacter (LoopSaboteurProcessor::SceneData& s)
+{
+    s.engineStage.store (0);
+    s.engineMix.store (0.0f);
+    s.engineIntensity.store (0.5f);
+    s.interpMode.store (0);
+    s.crushAA.store (true);
+    s.crushMu.store (true);
+    s.crushAll.store (false);
+    s.filterMode.store (0);
+    s.freqSplitMode.store (0);
+    s.freqSplitHz.store (500.0f);
+    s.stereoMode.store (0);
+    s.fxOnDryDrive.store (false);
+    s.fxOnDryTone.store (false);
+    s.fxOnDryRingMod.store (false);
+    s.fxOnDryFold.store (false);
+    s.ringModQuant.store (false);
+    for (auto* m : { &s.driveType, &s.foldTopology, &s.shimmerOctave, &s.smearCharacter, &s.stutterWindow,
+                     &s.varispeedCurve, &s.slideCurve, &s.reverseMode, &s.tapeMode, &s.ringModWave,
+                     &s.chaosDistribution, &s.feedbackCharacter, &s.stretchMode, &s.judderShape,
+                     &s.lookbackBehaviour, &s.decayCurve })
+        m->store (0);
+    s.trimDb.store (0.0f);
+    s.cageSilence.store (false);
+}
+
 void LoopSaboteurProcessor::resetSceneToDefaults (int sceneIdx)
 {
     if (sceneIdx < 0 || sceneIdx >= kNumScenes) return;
     auto& s = scenes[sceneIdx];
+    resetActCharacter (s);
     // v0.35 — audible default. Previous "4'33\"" ground state (chance=0,
     // mix=0) was a nice concept but confused real workflow: loading the
     // plugin made nothing happen, so people thought it was broken. We
@@ -2625,6 +2756,11 @@ void LoopSaboteurProcessor::loadSceneToKnobs (int sceneIdx)
     setParam (kParamStutter,   s.stutter      .load());
     setParam (kParamChaos,     s.chaos        .load());
     suppressAutoMirror.store (false);
+
+    // The knobs now match this Act, unless MIDI or automation moved on meanwhile.
+    actSyncPending.store (false);
+    if (selectedScene.load() != sceneIdx)
+        actSyncPending.store (true);
 }
 
 void LoopSaboteurProcessor::setStepScene (int stepIdx, int sceneIdx)
@@ -3406,16 +3542,63 @@ void LoopSaboteurProcessor::setSeqLength (int newLength)
     lastSeqStepAbsForRatio = -1;
 }
 
+juce::AudioProcessorParameter* LoopSaboteurProcessor::getBypassParameter() const
+{
+    return apvts.getParameter (kParamBypass);
+}
+
+// Message thread: moves a host parameter to match our state without the change
+// coming back at us as if the host had made it.
+void LoopSaboteurProcessor::setHostParam (const char* id, float value, bool asGesture)
+{
+    if (auto* p = apvts.getParameter (id))
+    {
+        const float norm = p->convertTo0to1 (value);
+        if (std::abs (p->getValue() - norm) < 1.0e-6f) return;
+        hostParamWriter.store (std::this_thread::get_id());
+        if (asGesture) p->beginChangeGesture();
+        p->setValueNotifyingHost (norm);
+        if (asGesture) p->endChangeGesture();
+        hostParamWriter.store (std::thread::id());
+    }
+}
+
+void LoopSaboteurProcessor::syncHostParamsFromState()
+{
+    setHostParam (kParamAct,    (float) selectedScene.load(), false);
+    setHostParam (kParamSeqOn,  seqOn.load()        ? 1.0f : 0.0f, false);
+    setHostParam (kParamBypass, masterBypass.load() ? 1.0f : 0.0f, false);
+}
+
+void LoopSaboteurProcessor::timerCallback()
+{
+    const int act = actParamToHost.exchange (-1);
+    if (act >= 0)
+        setHostParam (kParamAct, (float) act, false);
+
+    if (actSyncPending.load())
+        loadSceneToKnobs (selectedScene.load());
+}
+
 void LoopSaboteurProcessor::setSeqOn (bool on)
 {
     seqOn.store (on);
     if (! on)
         currentPlayingStep.store (-1);
+    setHostParam (kParamSeqOn, on ? 1.0f : 0.0f, true);
+}
+
+void LoopSaboteurProcessor::setMasterBypass (bool b)
+{
+    masterBypass.store (b);
+    setHostParam (kParamBypass, b ? 1.0f : 0.0f, true);
 }
 
 void LoopSaboteurProcessor::setSelectedScene (int sceneIdx)
 {
-    selectedScene.store (juce::jlimit (0, kNumScenes - 1, sceneIdx));
+    sceneIdx = juce::jlimit (0, kNumScenes - 1, sceneIdx);
+    selectedScene.store (sceneIdx);
+    setHostParam (kParamAct, (float) sceneIdx, true);
 }
 
 // BUG 1 fix: per-scene preset accessors
@@ -3479,6 +3662,7 @@ void LoopSaboteurProcessor::prepareToPlay (double sr, int /*samplesPerBlock*/)
     const int samples = juce::jlimit (0, lookaheadBufferSize - 1,
                                       (int) std::round (sampleRate * (ms / 1000.0)));
     lookaheadSamples.store (samples);
+    lookaheadActive = samples;
     setLatencySamples (samples);
 
     lastPpq = -1.0;
@@ -3487,7 +3671,15 @@ void LoopSaboteurProcessor::prepareToPlay (double sr, int /*samplesPerBlock*/)
     lastExpectedStep = 0;
     seqSampleCounter = 0;
     wasPlaying = false;
-    voice = {};
+    resetDspState();
+    onsets.prepare (sampleRate);
+    midiHeldMask = 0;
+    midiHeldAct  = -1;
+    lfoSamplesPending = kLfoTickSamples;
+    lfoLastAct    = -1;
+    lastEngineAct = -1;
+    bypassGain    = masterBypass.load() ? 0.0f : 1.0f;
+    bypassCleared = false;
     muteGateGain = 1.0f;        // v0.30
     globalCrushState.reset();   // v0.22
     // v0.30 — reset global FX state.
@@ -3530,9 +3722,6 @@ void LoopSaboteurProcessor::setLookaheadMs (int ms)
                         (int) std::round (sampleRate * (ms / 1000.0)))
         : 0;
     lookaheadSamples.store (samples);
-
-    lookaheadBuffer.clear();
-    lookaheadWritePos = 0;
 
     setLatencySamples (samples);
 }
@@ -3665,56 +3854,32 @@ void LoopSaboteurProcessor::applyStepLocks (ShapingParams& p, int stepIdx) const
         return stepParamLock[stepIdx * kNumLockableParams + slot].load();
     };
 
-    // Look up each lockable parameter by name, read its lock slot, and
-    // apply if non-NaN. The name→slot mapping is stable (see kLockable).
-    auto overlayFloat = [&] (const char* id, float& target, float lo, float hi)
+    for (const auto& f : kFloatFields)
     {
-        const int slot = lockableIndexForId (id);
-        if (slot < 0) return;
-        const float v = get (slot);
+        const float v = get (f.slot);
         if (! std::isnan (v))
-            target = juce::jlimit (lo, hi, v);
-    };
-
-    auto overlayInt = [&] (const char* id, int& target, int lo, int hi)
+            p.*(f.field) = juce::jlimit (f.lo, f.hi, v);
+    }
+    for (const auto& f : kIntFields)
     {
-        const int slot = lockableIndexForId (id);
-        if (slot < 0) return;
-        const float v = get (slot);
+        const float v = get (f.slot);
         if (! std::isnan (v))
-            target = juce::jlimit (lo, hi, (int) std::round (v));
-    };
-
-    overlayInt   (kParamDivision,  p.divisionIdx,  0, 16);
-    overlayInt   (kParamLookback,  p.lookbackIdx,  0, 16);
-    overlayInt   (kParamRate,      p.rateIdx,      0, 8);
-    overlayInt   (kParamJudder,    p.judderCount,  1, kMaxJudder);
-    overlayInt   (kParamJudderDiv, p.judderDivIdx, 0, 16);
-    overlayFloat (kParamPitch,     p.pitchSt,      -24.0f, 24.0f);
-    overlayFloat (kParamSlide,     p.slideSt,      -12.0f, 12.0f);
-    overlayFloat (kParamDecay,     p.decay,        0.0f, 1.0f);
-    overlayFloat (kParamReverse,   p.reverseChance, 0.0f, 1.0f);
-    overlayFloat (kParamCrunch,    p.crunch,       0.0f, 1.0f);
-    overlayFloat (kParamCrushRate, p.crushRate,    0.0f, 1.0f);
-    overlayFloat (kParamMix,       p.mix,          0.0f, 1.0f);
-    overlayFloat (kParamDrive,     p.drive,        0.0f, 1.0f);
-    overlayFloat (kParamTone,      p.tone,         0.0f, 1.0f);
-    overlayFloat (kParamFeedback,  p.feedback,     0.0f, 0.95f);
-    overlayFloat (kParamTape,      p.tape,         0.0f, 1.0f);
-    overlayFloat (kParamRingMod,   p.ringMod,      0.0f, 1.0f);
-    overlayFloat (kParamVarispeed, p.varispeed,    0.0f, 1.0f);
-    overlayFloat (kParamStereo,    p.stereo,       0.0f, 1.0f);
-    overlayFloat (kParamStretch,   p.stretch,      0.0f, 1.0f);
-    overlayFloat (kParamShimmer,   p.shimmer,      0.0f, 1.0f);
-    overlayFloat (kParamRes,       p.res,          0.0f, 0.98f);
-    overlayFloat (kParamFold,      p.fold,         0.0f, 1.0f);
-    overlayFloat (kParamGate,      p.gate,         -1.0f, 1.0f);
-    overlayFloat (kParamSmear,     p.smear,        0.0f, 1.0f);
-    overlayFloat (kParamStutter,   p.stutter,      0.0f, 1.0f);
-    overlayFloat (kParamChaos,     p.chaos,        0.0f, 1.0f);
-    overlayFloat (kParamGlobalMix, p.globalMix,    0.0f, 1.0f);
+            p.*(f.field) = juce::jlimit (f.lo, f.hi, (int) std::round (v));
+    }
     // kParamChance is present in the lock slot list so it shows up in
     // lock edit UI but it's applied at the decision site, not here.
+}
+
+void LoopSaboteurProcessor::applyModOffsets (ShapingParams& p) const noexcept
+{
+    for (const auto& f : kFloatFields)
+        if (lfoModOffset[f.slot] != 0.0f)
+            p.*(f.field) = juce::jlimit (f.modLo, f.modHi, p.*(f.field) + lfoModOffset[f.slot]);
+}
+
+LoopSaboteurProcessor::ShapingParams LoopSaboteurProcessor::paramsForSelected() const
+{
+    return actSyncPending.load() ? paramsFromScene (selectedScene.load()) : paramsFromKnobs();
 }
 
 // Build a ShapingParams from the current knob values (freehand mode).
@@ -3783,6 +3948,8 @@ LoopSaboteurProcessor::ShapingParams LoopSaboteurProcessor::paramsFromKnobs() co
             p.judderShape    = scenes[idx].judderShape.load();
             p.lookbackBehaviour = scenes[idx].lookbackBehaviour.load();
             p.decayCurve    = scenes[idx].decayCurve.load();
+            p.trimDb        = scenes[idx].trimDb.load();
+            p.engineIntensity = scenes[idx].engineIntensity.load();
 
             // v0.42 — per-Act stereo / FX-on-Dry / ring mod quantise.
             p.stereoMode     = juce::jlimit (0, 3, scenes[idx].stereoMode.load());
@@ -3832,39 +3999,7 @@ LoopSaboteurProcessor::ShapingParams LoopSaboteurProcessor::paramsFromKnobs() co
         }
     }
 
-    // v0.30 — apply LFO modulation offsets.
-    // Each lockable param index maps to a ShapingParams field.
-    // We clamp after adding so the LFO can't push values out of range.
-    auto applyMod = [this] (float& field, const juce::String& paramId, float lo, float hi)
-    {
-        const int slot = lockableIndexForId (paramId);
-        if (slot >= 0)
-            field = juce::jlimit (lo, hi, field + lfoModOffset[slot]);
-    };
-    applyMod (p.mix,           kParamMix,       0.0f, 1.0f);
-    applyMod (p.decay,         kParamDecay,     0.0f, 1.0f);
-    applyMod (p.reverseChance, kParamReverse,   0.0f, 1.0f);
-    applyMod (p.crunch,        kParamCrunch,    0.0f, 1.0f);
-    applyMod (p.crushRate,     kParamCrushRate, 0.0f, 1.0f);
-    applyMod (p.pitchSt,       kParamPitch,    -48.0f, 48.0f);
-    applyMod (p.slideSt,       kParamSlide,    -24.0f, 24.0f);
-    applyMod (p.drive,         kParamDrive,     0.0f, 1.0f);
-    applyMod (p.tone,          kParamTone,      0.0f, 1.0f);
-    applyMod (p.feedback,      kParamFeedback,  0.0f, 1.0f);
-    applyMod (p.tape,          kParamTape,      0.0f, 1.0f);
-    applyMod (p.ringMod,       kParamRingMod,   0.0f, 1.0f);
-    applyMod (p.varispeed,     kParamVarispeed, 0.0f, 1.0f);
-    applyMod (p.stereo,        kParamStereo,    0.0f, 1.0f);
-    applyMod (p.stretch,       kParamStretch,   0.0f, 1.0f);
-    applyMod (p.shimmer,       kParamShimmer,   0.0f, 1.0f);
-    applyMod (p.res,           kParamRes,       0.0f, 1.0f);
-    applyMod (p.fold,          kParamFold,      0.0f, 1.0f);
-    applyMod (p.gate,          kParamGate,      -1.0f, 1.0f);
-    applyMod (p.smear,         kParamSmear,     0.0f, 1.0f);
-    applyMod (p.stutter,       kParamStutter,   0.0f, 1.0f);
-    applyMod (p.chaos,         kParamChaos,     0.0f, 1.0f);
-    applyMod (p.globalMix,    kParamGlobalMix, 0.0f, 1.0f);
-
+    applyModOffsets (p);
     return p;
 }
 
@@ -3930,6 +4065,7 @@ LoopSaboteurProcessor::ShapingParams LoopSaboteurProcessor::paramsFromScene (int
     p.judderShape    = s.judderShape.load();
     p.lookbackBehaviour = s.lookbackBehaviour.load();
     p.decayCurve    = s.decayCurve.load();
+    p.trimDb        = s.trimDb.load();
 
     // v0.42 — per-Act stereo mode + FX-on-Dry + ring mod quantise.
     p.stereoMode     = juce::jlimit (0, 3, s.stereoMode.load());
@@ -3939,37 +4075,7 @@ LoopSaboteurProcessor::ShapingParams LoopSaboteurProcessor::paramsFromScene (int
     p.fxOnDryFold    = s.fxOnDryFold   .load();
     p.ringModQuant   = s.ringModQuant  .load();
 
-    // v0.30 — apply LFO modulation offsets.
-    auto applyMod = [this] (float& field, const juce::String& paramId, float lo, float hi)
-    {
-        const int slot = lockableIndexForId (paramId);
-        if (slot >= 0)
-            field = juce::jlimit (lo, hi, field + lfoModOffset[slot]);
-    };
-    applyMod (p.mix,           kParamMix,       0.0f, 1.0f);
-    applyMod (p.decay,         kParamDecay,     0.0f, 1.0f);
-    applyMod (p.reverseChance, kParamReverse,   0.0f, 1.0f);
-    applyMod (p.crunch,        kParamCrunch,    0.0f, 1.0f);
-    applyMod (p.crushRate,     kParamCrushRate, 0.0f, 1.0f);
-    applyMod (p.pitchSt,       kParamPitch,    -48.0f, 48.0f);
-    applyMod (p.slideSt,       kParamSlide,    -24.0f, 24.0f);
-    applyMod (p.drive,         kParamDrive,     0.0f, 1.0f);
-    applyMod (p.tone,          kParamTone,      0.0f, 1.0f);
-    applyMod (p.feedback,      kParamFeedback,  0.0f, 1.0f);
-    applyMod (p.tape,          kParamTape,      0.0f, 1.0f);
-    applyMod (p.ringMod,       kParamRingMod,   0.0f, 1.0f);
-    applyMod (p.varispeed,     kParamVarispeed, 0.0f, 1.0f);
-    applyMod (p.stereo,        kParamStereo,    0.0f, 1.0f);
-    applyMod (p.stretch,       kParamStretch,   0.0f, 1.0f);
-    applyMod (p.shimmer,       kParamShimmer,   0.0f, 1.0f);
-    applyMod (p.res,           kParamRes,       0.0f, 1.0f);
-    applyMod (p.fold,          kParamFold,      0.0f, 1.0f);
-    applyMod (p.gate,          kParamGate,      -1.0f, 1.0f);
-    applyMod (p.smear,         kParamSmear,     0.0f, 1.0f);
-    applyMod (p.stutter,       kParamStutter,   0.0f, 1.0f);
-    applyMod (p.chaos,         kParamChaos,     0.0f, 1.0f);
-    applyMod (p.globalMix,    kParamGlobalMix, 0.0f, 1.0f);
-
+    applyModOffsets (p);
     return p;
 }
 
@@ -3977,8 +4083,19 @@ LoopSaboteurProcessor::ShapingParams LoopSaboteurProcessor::paramsFromScene (int
 // instant a grid boundary crossing decides to fire, no matter whether
 // the params came from the knobs or from a stored scene — this keeps
 // freehand mode and sequencer mode sharing one engine.
-void LoopSaboteurProcessor::fireVoice (const ShapingParams& params, double samplesPerQuarter, int sourceSceneIdx, double durationOverrideQ, double slicePosOverride)
+void LoopSaboteurProcessor::fireVoice (const ShapingParams& params, double samplesPerQuarter, int sourceSceneIdx, double durationOverrideQ, double slicePosOverride, int forceReverse)
 {
+    if (engineV2 && voice.active)
+    {
+        // Hand the current slice over to the tail so it can finish fading.
+        tailVoice = voice;
+        if (! tailVoice.releasing)
+        {
+            tailVoice.releasing  = true;
+            tailVoice.releasePos = 0;
+        }
+    }
+
     // Unpack the ShapingParams locally for clarity.
     const int    divisionIdx   = params.divisionIdx;
     const int    lookbackIdx   = params.lookbackIdx;
@@ -4047,7 +4164,7 @@ void LoopSaboteurProcessor::fireVoice (const ShapingParams& params, double sampl
             }
         }
     }
-    const double sliceStartPos = (slicePosOverride >= 0.0)
+    double sliceStartPos = (slicePosOverride >= 0.0)
         ? slicePosOverride
         : wrapSamplePos ((double) writePos - adjustedLookback);
 
@@ -4076,6 +4193,8 @@ void LoopSaboteurProcessor::fireVoice (const ShapingParams& params, double sampl
             reversed = reverseChance > 0.01f && ((fireCounter & 1) != 0);
             break;
     }
+    if (forceReverse >= 0)
+        reversed = forceReverse != 0;   // ratchet hits repeat the first one
     fireCounter++;
 
     // Rate magnitude = pitch semitones × rate multiplier. Signed rate
@@ -4095,9 +4214,46 @@ void LoopSaboteurProcessor::fireVoice (const ShapingParams& params, double sampl
     const int subOutputSamples = (judderCount > 1) ? judderDivSamples : divisionSamples;
     const double sourceSpanSamples = (double) subOutputSamples * pitchRate;
 
-    const double retrigStartPos = reversed
+    double retrigStartPos = reversed
         ? wrapSamplePos (sliceStartPos + sourceSpanSamples)
         : sliceStartPos;
+
+    if (engineV2)
+    {
+        // Pick the start so the read head never catches the write head: past
+        // it lies audio from 32 seconds ago.
+        const double safety = 4.0;
+        if (slicePosOverride < 0.0)
+        {
+            const double need = reversed ? safety
+                : juce::jmax (safety, (pitchRate - (frozenNow ? 0.0 : 1.0)) * subOutputSamples + safety);
+            const double oldest = (double) circularBufferSize - sampleRate * 0.5 - divisionSamples;
+
+            double age = adjustedLookback;
+            if (params.lookbackBehaviour == kLookbackTransient)
+            {
+                const double reach = juce::jmax (age * 0.5, samplesPerQuarter);
+                const auto hit = onsets.nearestAge (age, need, juce::jmin (oldest, age + reach));
+                if (hit >= 0) age = (double) hit;
+            }
+            age = juce::jlimit (need, juce::jmax (need, oldest), age);
+            sliceStartPos = wrapSamplePos (std::round ((double) writePos - age));
+        }
+
+        retrigStartPos = sliceStartPos;
+        if (reversed)
+        {
+            const double available = wrapSamplePos ((double) writePos - sliceStartPos) - safety;
+            retrigStartPos = wrapSamplePos (sliceStartPos + juce::jlimit (0.0, juce::jmax (0.0, available),
+                                                                         std::round (sourceSpanSamples)));
+        }
+
+        voice.judderXfadeRemaining = 0;
+        voice.haasWritePos = 0;
+        std::memset (voice.haasBuffer, 0, sizeof (voice.haasBuffer));
+    }
+    voice.reversed     = reversed;
+    voice.sliceBasePos = sliceStartPos;
 
     // Configure the voice in one shot.
     voice.active          = true;
@@ -4120,16 +4276,16 @@ void LoopSaboteurProcessor::fireVoice (const ShapingParams& params, double sampl
         voice.totalSamples          = voice.samplesRemaining;
 
         // v0.5.0 — Judder shape: adjust first interval for non-even modes
-        if (voice.voiceJudderShape == 1)  // Accelerating — first interval longest
+        if (params.judderShape == 1)  // Accelerating — first interval longest
         {
             // Scale first interval to ~1.8x, subsequent get shorter
             voice.judderCountdown = (int) (judderDivSamples * 1.8f);
         }
-        else if (voice.voiceJudderShape == 2)  // Decelerating — first interval shortest
+        else if (params.judderShape == 2)  // Decelerating — first interval shortest
         {
             voice.judderCountdown = (int) (judderDivSamples * 0.4f);
         }
-        else if (voice.voiceJudderShape == 3)  // Random — jittered first interval
+        else if (params.judderShape == 3)  // Random — jittered first interval
         {
             const float jitter = 0.5f + rng.nextFloat();  // 0.5x to 1.5x
             voice.judderCountdown = (int) (judderDivSamples * jitter);
@@ -4214,6 +4370,53 @@ void LoopSaboteurProcessor::fireVoice (const ShapingParams& params, double sampl
     // out with this Act's character after the voice has ended. Each
     // new fire resets it to that Act's value.
     smearFeedAmount     = params.smear;
+
+    smearSendTarget     = params.smear;
+    smearModeBaked      = voice.voiceSmearCharacter;
+    smearMixTarget      = juce::jlimit (0.0f, 1.0f, voice.voiceMix);
+
+    // Everything below is worked out once per slice instead of per sample.
+    {
+        const float phase = juce::jlimit (0.0f, 1.0f, voice.voiceMix) * juce::MathConstants<float>::halfPi;
+        voice.trimGain = juce::Decibels::decibelsToGain (juce::jlimit (-24.0f, 24.0f, params.trimDb));
+        voice.mixDry = std::cos (phase);
+        voice.mixWet = std::sin (phase);
+        if (engineV2)
+        {
+            // Half way between equal power and equal gain. Slices are usually
+            // related to the dry signal, so equal power bulges at 50%.
+            voice.mixDry = std::pow (juce::jmax (0.0f, voice.mixDry), 1.5f);
+            voice.mixWet = std::pow (juce::jmax (0.0f, voice.mixWet), 1.5f);
+        }
+        voice.mixWet *= voice.trimGain;
+
+        const float depth   = std::abs (voice.voiceGate);
+        const float decayMs = voice.voiceGate < 0.0f
+            ? juce::jlimit (8.0f, 300.0f, 300.0f * (1.0f - depth * 0.95f))
+            : juce::jlimit (0.5f, 8.0f, 8.0f * (1.0f - depth * 0.9f));
+        voice.gateDecayCoeff = std::exp (-1.0f / (float) (sampleRate * decayMs * 0.001f));
+        voice.xoverCoeff     = 1.0f - std::exp (-juce::MathConstants<float>::twoPi
+                                                * voice.voiceFreqSplitHz / (float) sampleRate);
+        voice.ringModFreq    = ringModHz (voice.voiceRingMod, voice.voiceRingModQuant);
+        voice.driveShape.set (voice.voiceDrive, voice.voiceDriveType);
+        voice.foldShape .set (voice.voiceFold,  voice.voiceFoldTopology);
+        voice.toneFilter.reset();
+        voice.toneFilter.set (voice.voiceFilterMode, voice.voiceTone, voice.voiceRes, sampleRate);
+        for (auto& o : voice.osDrive) o.reset();
+        for (auto& o : voice.osFold)  o.reset();
+
+        voice.fadeSamples  = juce::jmax (16, (int) std::round (sampleRate * 0.002));
+        voice.fadeInPos    = 0;
+        voice.releasePos   = 0;
+        voice.releasing    = false;
+        voice.shimmerPhase = 0.0;
+        voice.gfx = {};
+        voice.gfx.crush   = params.crushAll;
+        voice.gfx.drive   = params.fxOnDryDrive;
+        voice.gfx.tone    = params.fxOnDryTone;
+        voice.gfx.ringMod = params.fxOnDryRingMod;
+        voice.gfx.fold    = params.fxOnDryFold;
+    }
 
     // Reset filter state so each fire starts clean (no leftover DC
     // from a previous voice's tail bleeding into the next slice).
@@ -4391,6 +4594,1695 @@ void LoopSaboteurProcessor::applyCrunch (float& l, float& r, float bitAmount, fl
 }
 
 // ----------------------------------------------------------------------------
+//  Advances all 32 MODs by `numElapsed` samples and works out the offsets of
+//  the playing Act.
+// ----------------------------------------------------------------------------
+void LoopSaboteurProcessor::tickLfos (int numElapsed, double samplePpq, bool isPlaying, int activeActForLfo) noexcept
+{
+// v0.30 — LFO modulation engine. Advance phase using PPQ and
+// compute per-sample offsets for targeted parameters.
+// Only apply LFOs from the currently-playing Act.
+{
+    // Clear the offset array each sample.
+    std::fill (std::begin (lfoModOffset), std::end (lfoModOffset), 0.0f);
+
+    // v0.34 — sample period in ms, used by envelope progression.
+    const double msPerSample = numElapsed * 1000.0 / sampleRate;
+
+    // v0.35 — Advance phases for ALL scenes' LFOs so the MOD-page
+    // scope is always alive, regardless of which Act the sequencer
+    // is currently playing or which Act the user is editing. We
+    // still only apply modulation to audio from the ACTIVE Act —
+    // non-active Acts advance their state but don't touch
+    // lfoModOffset. This makes LFOs behave as first-class modulators
+    // that are "always running" whenever the plugin is live.
+    for (int si = 0; si < kNumScenes; ++si)
+    {
+        const bool applyToAudio = (si == activeActForLfo);
+
+        for (int li = 0; li < kNumLfosPerAct; ++li)
+        {
+            auto& lfo = lfos[si][li];
+            const int   target = lfo.targetSlot.load();
+            const float depth  = lfo.depth.load();
+            const int   shape  = lfo.shape.load();
+            const bool  isEnv  = (shape == kLfoEnvAHD);
+            const bool  isFollow = (shape == kLfoEnvFollow);
+
+            // v0.38 — cross-mod input: any other LFO in this Act
+            // whose crossTargetLfo points at ME contributes to my
+            // effective depth. We read their lastOutput — which is
+            // one sample stale — which breaks feedback loops and
+            // removes any ordering dependency between the 4 LFOs.
+            // At LFO rates a 1-sample delay is musically imperceptible.
+            float depthMod = 0.0f;
+            for (int other = 0; other < kNumLfosPerAct; ++other)
+            {
+                if (other == li) continue;  // no self-mod
+                const auto& oLfo = lfos[si][other];
+                if (oLfo.crossTargetLfo.load() == li)
+                    depthMod += oLfo.lastOutput * oLfo.crossDepth.load();
+            }
+            // (1 + depthMod) is the scaling factor. depthMod of 0
+            // means no change; 1 means "double my depth"; -1 means
+            // "invert it". Clamped so runaway accumulation can't
+            // push effective depth outside a sensible range.
+            const float effDepth = juce::jlimit (-1.0f, 1.0f,
+                                                 depth * (1.0f + depthMod));
+
+            // Phase/stage still advances even with zero depth or no
+            // target, so the scope preview keeps scrolling while the
+            // user dials in settings.
+            float val = 0.0f;
+
+            if (isEnv)
+            {
+                // v0.34 — AHD envelope. Retriggered by fireLfoTriggers
+                // via envPending flag. Monopolar output 0..+1; the
+                // multiply by (possibly negative) depth gives inversion.
+                if (lfo.envPending)
+                {
+                    lfo.envStage   = 1;      // -> attack
+                    lfo.envPos     = 0.0;
+                    lfo.envPending = false;
+                }
+
+                if (lfo.envStage > 0)
+                {
+                    const double aMs = (double) juce::jmax (0.1f, lfo.attackMs.load());
+                    const double hMs = (double) juce::jmax (0.0f, lfo.holdMs.load());
+                    const double dMs = (double) juce::jmax (0.1f, lfo.decayMs.load());
+
+                    switch (lfo.envStage)
+                    {
+                        case 1: // attack
+                            lfo.envValue = (float) juce::jlimit (0.0, 1.0, lfo.envPos / aMs);
+                            lfo.envPos += msPerSample;
+                            if (lfo.envPos >= aMs)
+                            {
+                                lfo.envStage = (hMs > 0.0) ? 2 : 3;
+                                lfo.envPos   = 0.0;
+                                lfo.envValue = 1.0f;
+                            }
+                            break;
+                        case 2: // hold
+                            lfo.envValue = 1.0f;
+                            lfo.envPos += msPerSample;
+                            if (lfo.envPos >= hMs)
+                            {
+                                lfo.envStage = 3;
+                                lfo.envPos   = 0.0;
+                            }
+                            break;
+                        case 3: // decay
+                            lfo.envValue = (float) juce::jlimit (0.0, 1.0, 1.0 - (lfo.envPos / dMs));
+                            lfo.envPos += msPerSample;
+                            if (lfo.envPos >= dMs)
+                            {
+                                lfo.envStage = 0;
+                                lfo.envPos   = 0.0;
+                                lfo.envValue = 0.0f;
+                            }
+                            break;
+                        default: break;
+                    }
+                }
+
+                val = lfo.envValue;  // monopolar 0..+1
+            }
+            else if (isFollow)
+            {
+                // v0.5.0 — Envelope follower: tracks input amplitude.
+                // Rate knob repurposes as smoothing time. Higher rate
+                // index = faster response. Uses a simple one-pole
+                // filter with asymmetric attack/release.
+                const int rateIdx = lfo.rateIdx.load();
+                // Map rate index to smoothing time: lower index = more
+                // smoothing. rateIdx 0 = ~200ms, rateIdx max = ~2ms.
+                const float smoothMs = juce::jlimit (1.0f, 200.0f,
+                    200.0f / juce::jmax (1.0f, (float) rateIdx));
+                const float attackCoeff = std::exp (-(float) numElapsed / (float) (sampleRate * smoothMs * 0.001f * 0.3f));
+                const float releaseCoeff = std::exp (-(float) numElapsed / (float) (sampleRate * smoothMs * 0.001f));
+
+                // v0.6.0 — input gain / sensitivity boost.
+                const float inputLvl = juce::jlimit (0.0f, 1.0f,
+                    envFollowInputLevel * lfo.envFollowGain.load());
+                // Asymmetric follower: fast attack, slower release.
+                if (inputLvl > lfo.envFollowValue)
+                    lfo.envFollowValue = attackCoeff * lfo.envFollowValue
+                                       + (1.0f - attackCoeff) * inputLvl;
+                else
+                    lfo.envFollowValue = releaseCoeff * lfo.envFollowValue
+                                       + (1.0f - releaseCoeff) * inputLvl;
+
+                val = juce::jlimit (0.0f, 1.0f, lfo.envFollowValue);
+            }
+            else
+            {
+                // LFO (continuous waveform) path — rate==Off means
+                // we still show a flat line but don't advance phase.
+                const int rateIdx = lfo.rateIdx.load();
+                if (rateIdx > 0)
+                {
+                    const bool synced = lfo.sync.load();
+                    if (synced)
+                    {
+                        // v0.37 — SYNC: the rate knob means bar
+                        // divisions. Phase derives from host PPQ so
+                        // all LFOs at a given rate stay in lockstep
+                        // with musical time. Retriggers on loop
+                        // wrap — that's the correct behaviour for
+                        // tempo-synced modulation.
+                        const double lfoQ = lfoDivisionIndexToQuarters (rateIdx);
+                        if (lfoQ > 0.0001)
+                        {
+                            if (isPlaying)
+                            {
+                                lfo.phase = std::fmod (samplePpq / lfoQ, 1.0);
+                                if (lfo.phase < 0.0) lfo.phase += 1.0;
+                            }
+                            else
+                            {
+                                // Host stopped: keep the LFO turning
+                                // at the musical rate so UI scope
+                                // doesn't freeze. Uses BPM fallback.
+                                const double bpm = (lastKnownBpm.load() > 1.0) ? lastKnownBpm.load() : 120.0;
+                                const double secPerCycle = (lfoQ * 60.0) / bpm;
+                                if (secPerCycle > 1.0e-6)
+                                    lfo.phase += (numElapsed / sampleRate) / secPerCycle;
+                                if (lfo.phase >= 1.0) lfo.phase -= std::floor (lfo.phase);
+                            }
+                        }
+                    }
+                    else
+                    {
+                        // v0.37 — FREE: the rate knob means Hz.
+                        // Pure sample-clock accumulation, no PPQ,
+                        // no BPM, no transport coupling. Survives
+                        // loop wraps, stops, starts, tempo changes
+                        // without a retrigger. This is the actual
+                        // "free" in free-run.
+                        const double hz = lfoHzIndexToHz (rateIdx);
+                        if (hz > 1.0e-6 && sampleRate > 1.0)
+                            lfo.phase += numElapsed * hz / sampleRate;
+                        if (lfo.phase >= 1.0) lfo.phase -= std::floor (lfo.phase);
+                    }
+
+                    const double ph = lfo.phase;
+                    switch (shape)
+                    {
+                        default:
+                        case kLfoSine:
+                            val = (float) std::sin (ph * juce::MathConstants<double>::twoPi);
+                            break;
+                        case kLfoTriangle:
+                            val = (float) (ph < 0.5 ? (4.0 * ph - 1.0) : (3.0 - 4.0 * ph));
+                            break;
+                        case kLfoSaw:
+                            val = (float) (1.0 - 2.0 * ph);
+                            break;
+                        case kLfoSquare:
+                            val = ph < 0.5f ? 1.0f : -1.0f;
+                            break;
+                        case kLfoSandH:
+                        {
+                            // v0.9.1 — detect cycle wrap by comparing
+                            // current phase to previous. Latch a fresh
+                            // random value each time the phase resets.
+                            if (ph < lfo.sAndHPrev)
+                                lfo.sAndHValue = rng.nextFloat() * 2.0f - 1.0f;
+                            lfo.sAndHPrev = ph;
+                            val = lfo.sAndHValue;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // v0.38 — stored/applied with cross-mod-adjusted depth
+            // so other LFOs that target me via crossTargetLfo can
+            // actually move the needle. lastOutput feeds the next
+            // sample's cross-mod inputs on other LFOs.
+            lfo.lastOutput = val * effDepth;
+
+            // Only the active Act's LFOs actually modulate audio;
+            // everyone else just keeps their phase ticking.
+            if (applyToAudio
+                && target >= 0 && target < kNumLockableParams
+                && std::abs (effDepth) >= 0.0001f)
+            {
+                lfoModOffset[target] += val * effDepth;
+            }
+        }
+    }
+}
+}
+
+// ----------------------------------------------------------------------------
+//  Renders one sample of one slice: buffer read, per-Act FX, stereo placement,
+//  then advances the read head. Used for the current voice and (engine 2) for
+//  the outgoing one that is still fading.
+// ----------------------------------------------------------------------------
+void LoopSaboteurProcessor::renderVoice (PlaybackVoice& voice, const GfxFlags& gfx, int numChannels,
+                                         bool frozen, float& outL, float& outR)
+{
+    // 3. Produce the voice's sample (or silence if idle).
+    float sliceL = 0.0f, sliceR = 0.0f;
+    const bool voiceActive = voice.active;
+    // v0.5.0 — freq split state (declared here so recombine can see them).
+    float freqSplitDryL = 0.0f, freqSplitDryR = 0.0f;
+    int   splitMode = 0;
+
+    if (voiceActive)
+    {
+        // v0.25 — STRETCH: granular time-stretch with three
+        // overlapping Hann-windowed grains spaced 120° apart.
+        // Three grains sum to near-constant energy, eliminating
+        // the amplitude ripple that two grains produce at high
+        // stretch values. Pitch is preserved; only playback
+        // duration changes. When stretch = 0 the branch is
+        // skipped and we do a plain single-sample read.
+        if (voice.voiceStretch > 0.0001f)
+        {
+            // v0.5.0 — 4-grain granular stretch with interpolated reads.
+            // 4 Hann-windowed grains at 90° phase offsets sum to constant
+            // energy (2.0), giving smoother overlap than the old 3-grain
+            // approach. Grain length ~120ms reduces audible granularity.
+            constexpr int nGrains = PlaybackVoice::kNumStretchGrains;  // 4
+            int gl = voice.stretchGrainLen;
+            const double normalRate = voice.rate;
+            const int iMode = voice.voiceInterpMode;
+
+            // Source cursor advances slower → time stretches.
+            // At 100% stretch, source plays at 25% speed → 4x stretch.
+            // v0.5.0 — mode-aware DSP branching based on stretchMode
+            double stretchFactor;
+            switch (voice.voiceStretchMode)
+            {
+                default:
+                case 0:  // Standard — original
+                    stretchFactor = 1.0 - (double) voice.voiceStretch * 0.75;
+                    break;
+                case 1:  // Paulstretch — massive overlap, frozen texture
+                    stretchFactor = 1.0 - (double) voice.voiceStretch * 0.95;  // source barely moves
+                    break;
+                case 2:  // Spectral — freeze grain positions when stretch > 0.5
+                    if (voice.voiceStretch > 0.5f)
+                    {
+                        stretchFactor = 0.0;  // source stops completely
+                    }
+                    else
+                    {
+                        stretchFactor = 1.0 - (double) voice.voiceStretch * 1.5;
+                    }
+                    break;
+                case 3:  // Formant — shorter grains for vocal clarity
+                    stretchFactor = 1.0 - (double) voice.voiceStretch * 0.75;
+                    // Note: grain length adjustment happens at fire time
+                    break;
+            }
+            if (engineV2 && voice.voiceStretchMode == 3)
+                gl = juce::jmax (256, gl / 4);   // Tight: short grains
+            const int quarterGl = gl / nGrains;
+            voice.stretchSourcePos += normalRate * stretchFactor;
+            if (voice.stretchSourcePos >= (double) circularBufferSize)
+                voice.stretchSourcePos -= (double) circularBufferSize;
+            if (voice.stretchSourcePos < 0.0)
+                voice.stretchSourcePos += (double) circularBufferSize;
+
+            // Advance all grain read heads at normal speed
+            for (int g = 0; g < nGrains; ++g)
+            {
+                voice.stretchGrainPos[g] += normalRate;
+                if (voice.stretchGrainPos[g] >= (double) circularBufferSize)
+                    voice.stretchGrainPos[g] -= (double) circularBufferSize;
+                if (voice.stretchGrainPos[g] < 0.0)
+                    voice.stretchGrainPos[g] += (double) circularBufferSize;
+            }
+
+            // Advance grain counter; reset each grain at its 1/N interval
+            voice.stretchGrainCount++;
+            for (int g = 0; g < nGrains; ++g)
+            {
+                // A grain may only jump while its window is at zero, which for
+                // grain g is N-g quarters in. Engine 1 used g quarters, so two
+                // of the four grains jumped at full volume.
+                const int resetPoint = (g == 0) ? 0 : quarterGl * (engineV2 ? nGrains - g : g);
+                if ((g == 0 && voice.stretchGrainCount >= gl)
+                    || (g != 0 && voice.stretchGrainCount == resetPoint))
+                {
+                    if (g == 0) voice.stretchGrainCount -= gl;
+                    voice.stretchGrainPos[g] = voice.stretchSourcePos;
+                    // Deep and Freeze sit on one spot, so spread the grains a
+                    // little or they buzz at the grain rate.
+                    if (engineV2 && (voice.voiceStretchMode == 1 || stretchFactor == 0.0))
+                        voice.stretchGrainPos[g] -= rng.nextDouble() * 0.35 * gl;
+                }
+            }
+
+            // Sum grains with Hann windows at 90° offsets + interpolated reads
+            const float twoPiF = juce::MathConstants<float>::twoPi;
+            sliceL = 0.0f;
+            sliceR = 0.0f;
+            for (int g = 0; g < nGrains; ++g)
+            {
+                if (engineV2)
+                    voice.stretchGrainPos[g] = behindWriteHead (voice.stretchGrainPos[g], frozen);
+                const float phase = (float) ((voice.stretchGrainCount + quarterGl * g) % gl) / (float) gl;
+                const float win = 0.5f * (1.0f - std::cos (phase * twoPiF));
+                const float sL = readBufferInterp (0, voice.stretchGrainPos[g], iMode);
+                sliceL += sL * win;
+                if (numChannels > 1)
+                    sliceR += readBufferInterp (1, voice.stretchGrainPos[g], iMode) * win;
+            }
+            // 4 Hann windows at 90° sum to 2.0; normalise to unity.
+            sliceL *= 0.5f;
+            sliceR = (numChannels > 1) ? (sliceR * 0.5f) : sliceL;
+        }
+        else
+        {
+            // v0.30 — interpolated read eliminates ZOH noise at
+            // non-unity pitch rates. Negligible CPU overhead.
+            // v0.41 — voice carries its source Act's interp mode so
+            // a slice keeps its character through Act changes.
+            sliceL = readBufferInterp (0, voice.readPos, voice.voiceInterpMode);
+            sliceR = (numChannels > 1) ? readBufferInterp (1, voice.readPos, voice.voiceInterpMode) : sliceL;
+        }
+
+        // v0.43 — judder crossfade: equal-power blend old grain tail
+        // into new grain start to eliminate clicks at retrigger
+        // boundaries. Cosine curve avoids the -6 dB mid-dip that
+        // a linear crossfade produces on uncorrelated signals
+        // (reversed grains, different pitch, etc.).
+        // The old grain uses its pre-decay gain level so the
+        // crossfade doesn't introduce a sudden level jump.
+        if (voice.judderXfadeRemaining > 0)
+        {
+            const float phase = (float) voice.judderXfadeRemaining
+                              / (float) (engineV2 ? voice.fadeSamples : PlaybackVoice::kJudderXfadeSamples);
+            // phase goes from 1→0. Equal-power: cos/sin pair.
+            const float xfNew = engineV2 ? riseCurve (1.0f - phase)
+                                         : std::sin ((1.0f - phase) * juce::MathConstants<float>::halfPi);
+            const float xfOld = engineV2 ? 1.0f - xfNew
+                                         : std::cos ((1.0f - phase) * juce::MathConstants<float>::halfPi);
+            float oldL = readBufferInterp (0, voice.judderOldReadPos, voice.voiceInterpMode);
+            float oldR = (numChannels > 1)
+                ? readBufferInterp (1, voice.judderOldReadPos, voice.voiceInterpMode) : oldL;
+            // Compensate for the gain difference: old grain was at
+            // judderOldGain, new grain is at currentGain. Scale old
+            // samples so the blend doesn't jump in level.
+            if (voice.currentGain > 0.0001f)
+            {
+                const float gainComp = voice.judderOldGain / voice.currentGain;
+                oldL *= gainComp;
+                oldR *= gainComp;
+            }
+            sliceL = sliceL * xfNew + oldL * xfOld;
+            sliceR = sliceR * xfNew + oldR * xfOld;
+            voice.judderOldReadPos += voice.judderOldRate;
+            if (engineV2)
+                voice.judderOldReadPos = behindWriteHead (voice.judderOldReadPos, frozen);
+            if (voice.judderOldReadPos >= (double) circularBufferSize)
+                voice.judderOldReadPos -= (double) circularBufferSize;
+            if (voice.judderOldReadPos < 0.0)
+                voice.judderOldReadPos += (double) circularBufferSize;
+            voice.judderXfadeRemaining--;
+        }
+
+        // --- v0.6.0 Frequency split (per-Act) ----------------------------
+        // When Low Only or High Only is active, a cascaded two-pole
+        // (12 dB/oct) crossover splits the signal BEFORE any FX so
+        // that crunch, drive, fold, tape, shimmer, stutter, chaos —
+        // everything — only processes the chosen band. The excluded
+        // band is stashed in freqSplitDryL/R and recombined after
+        // all FX, keeping it pristine. This lets you keep kicks
+        // clean while mangling everything above the crossover, etc.
+        splitMode = voice.voiceFreqSplitMode;
+        if (splitMode != 0)
+        {
+            const float xHz  = voice.voiceFreqSplitHz;
+            const float xCoeff = engineV2 ? voice.xoverCoeff
+                               : 1.0f - std::exp (-juce::MathConstants<float>::twoPi
+                                                   * xHz / (float) sampleRate);
+            // First LP stage
+            voice.xoverLpL += xCoeff * (sliceL - voice.xoverLpL);
+            voice.xoverLpR += xCoeff * (sliceR - voice.xoverLpR);
+            // Second LP stage (cascaded → 12 dB/oct)
+            voice.xoverHpL += xCoeff * (voice.xoverLpL - voice.xoverHpL);
+            voice.xoverHpR += xCoeff * (voice.xoverLpR - voice.xoverHpR);
+
+            if (splitMode == 1) // Low Only — process lows, keep highs clean
+            {
+                freqSplitDryL = sliceL - voice.xoverHpL;
+                freqSplitDryR = sliceR - voice.xoverHpR;
+                sliceL = voice.xoverHpL;
+                sliceR = voice.xoverHpR;
+            }
+            else // High Only — process highs, keep lows clean
+            {
+                freqSplitDryL = voice.xoverHpL;
+                freqSplitDryR = voice.xoverHpR;
+                sliceL = sliceL - voice.xoverHpL;
+                sliceR = sliceR - voice.xoverHpR;
+            }
+        }
+
+        // v0.22 — skip per-voice crush when "All audio" mode is on
+        // (the master output path handles it instead).
+        // v0.41 — also use voice's baked AA/Mu flags so per-Act crush
+        // character holds steady for the slice's full lifetime.
+        if (! gfx.crush)
+            applyCrunch (sliceL, sliceR, voice.voiceCrunch, voice.voiceCrushRate, voice.crushState,
+                         voice.voiceCrushAA, voice.voiceCrushMu);
+
+        // --- FX row --------------------------------------------------
+        // DRIVE: multi-mode saturation. At 0 we return the signal untouched.
+        // v0.30 — skip per-voice when global toggle is on.
+        // v0.5.0 — mode-aware branching based on voiceDriveType.
+        if (engineV2)
+        {
+            if (voice.voiceDrive > 0.0001f && ! gfx.drive)
+            {
+                sliceL = voice.osDrive[0].process (sliceL, voice.driveShape);
+                sliceR = voice.osDrive[1].process (sliceR, voice.driveShape);
+            }
+        }
+        else if (voice.voiceDrive > 0.0001f && ! gfx.drive)
+        {
+            const float d = voice.voiceDrive;
+            const float g = 1.0f + d * 5.0f;
+            const float wet = d;
+            float satL, satR;
+
+            switch (voice.voiceDriveType)
+            {
+                default:
+                case 0:  // Tape — symmetric soft-clip (tanh)
+                    satL = std::tanh (sliceL * g);
+                    satR = std::tanh (sliceR * g);
+                    break;
+                case 1:  // Tube — asymmetric even harmonics (shifted tanh)
+                {
+                    const float bias = 0.2f * d;
+                    satL = std::tanh ((sliceL + bias) * g) - std::tanh (bias * g);
+                    satR = std::tanh ((sliceR + bias) * g) - std::tanh (bias * g);
+                    break;
+                }
+                case 2:  // Diode — hard clip, odd harmonics
+                    satL = juce::jlimit (-1.0f, 1.0f, sliceL * g);
+                    satR = juce::jlimit (-1.0f, 1.0f, sliceR * g);
+                    break;
+                case 3:  // Fuzz — extreme asymmetric (positive crushed, negative clipped)
+                {
+                    const float fuzzL = sliceL * g;
+                    const float fuzzR = sliceR * g;
+                    satL = fuzzL > 0.0f ? std::tanh (fuzzL * 3.0f) : juce::jlimit (-1.0f, 0.0f, fuzzL);
+                    satR = fuzzR > 0.0f ? std::tanh (fuzzR * 3.0f) : juce::jlimit (-1.0f, 0.0f, fuzzR);
+                    break;
+                }
+            }
+            sliceL = (1.0f - wet) * sliceL + wet * satL;
+            sliceR = (1.0f - wet) * sliceR + wet * satR;
+        }
+
+        // TONE + RES filter (v0.24 / v0.5.0 multi-mode).
+        //
+        // v0.5.0 — four selectable modes per-Act:
+        //   Tilt (legacy):  0.5=bypass, <0.5=LP dark, >0.5=HF bright
+        //   LP:  Tone 0→1 maps cutoff 20 Hz→20 kHz, Res = resonance
+        //   HP:  same range, high-pass output
+        //   BP:  same range, bandpass output
+        //
+        // All modes use the same Chamberlin SVF with soft-clipped
+        // feedback; we just pick which output (low/band/high) to use.
+        //
+        // v0.30 — skip per-voice when global toggle is on.
+        if (engineV2)
+        {
+            if (! gfx.tone)
+                voice.toneFilter.process (sliceL, sliceR);
+        }
+        else if (! gfx.tone)
+        {
+            const int fMode = voice.voiceFilterMode;
+
+            auto softClip = [] (float x) -> float
+            {
+                const float x2 = x * x;
+                return x * (27.0f + x2) / (27.0f + 9.0f * x2);
+            };
+
+            if (fMode == loopsab::kFilterTilt)
+            {
+                // --- legacy Tilt mode (unchanged behaviour) ---
+                if (voice.voiceTone < 0.499f)
+                {
+                    const float toneNorm = voice.voiceTone * 2.0f;
+                    const double cutoffHz = juce::jlimit (
+                        30.0, sampleRate * 0.45,
+                        350.0 * std::pow (60.0, (double) toneNorm));
+                    const double fRaw = 2.0 * std::sin (juce::MathConstants<double>::pi
+                                                         * cutoffHz / sampleRate);
+                    const float f = (float) juce::jlimit (0.0, 0.48, fRaw);
+                    const float q = juce::jmax (0.005f, 1.0f - voice.voiceRes);
+
+                    {
+                        const float bp = softClip (voice.svfBandL);
+                        const float high = sliceL - voice.svfLowL - q * bp;
+                        voice.svfBandL += f * high;
+                        voice.svfLowL  += f * softClip (voice.svfBandL);
+                        sliceL = voice.svfLowL;
+                    }
+                    {
+                        const float bp = softClip (voice.svfBandR);
+                        const float high = sliceR - voice.svfLowR - q * bp;
+                        voice.svfBandR += f * high;
+                        voice.svfLowR  += f * softClip (voice.svfBandR);
+                        sliceR = voice.svfLowR;
+                    }
+                }
+                else if (voice.voiceTone > 0.501f)
+                {
+                    const float airAmt = (voice.voiceTone - 0.5f) * 2.0f;
+                    const float hpCoeff = 0.7f;
+                    voice.svfLowL += hpCoeff * (sliceL - voice.svfLowL);
+                    voice.svfLowR += hpCoeff * (sliceR - voice.svfLowR);
+                    const float hfL = sliceL - voice.svfLowL;
+                    const float hfR = sliceR - voice.svfLowR;
+                    sliceL += hfL * airAmt * 3.0f;
+                    sliceR += hfR * airAmt * 3.0f;
+                }
+            }
+            else
+            {
+                // --- LP / HP / BP: full-range resonant SVF ---
+                // Tone 0→1 maps cutoff exponentially 20 Hz → Nyquist*0.45
+                const double cutoffHz = juce::jlimit (
+                    20.0, sampleRate * 0.45,
+                    20.0 * std::pow (1000.0, (double) voice.voiceTone));
+                const double fRaw = 2.0 * std::sin (juce::MathConstants<double>::pi
+                                                     * cutoffHz / sampleRate);
+                const float f = (float) juce::jlimit (0.0, 0.48, fRaw);
+                // Res 0→1 maps damping 1→0.005 (higher res = sharper peak)
+                const float q = juce::jmax (0.005f, 1.0f - voice.voiceRes * 0.995f);
+
+                // Left channel SVF tick
+                {
+                    const float bp = softClip (voice.svfBandL);
+                    const float high = sliceL - voice.svfLowL - q * bp;
+                    voice.svfBandL += f * high;
+                    voice.svfLowL  += f * softClip (voice.svfBandL);
+                }
+                // Right channel SVF tick
+                {
+                    const float bp = softClip (voice.svfBandR);
+                    const float high = sliceR - voice.svfLowR - q * bp;
+                    voice.svfBandR += f * high;
+                    voice.svfLowR  += f * softClip (voice.svfBandR);
+                }
+
+                // Pick the output based on mode
+                switch (fMode)
+                {
+                    default:
+                    case loopsab::kFilterLP:
+                        sliceL = voice.svfLowL;
+                        sliceR = voice.svfLowR;
+                        break;
+                    case loopsab::kFilterHP:
+                        sliceL = sliceL - voice.svfLowL - q * softClip (voice.svfBandL);
+                        sliceR = sliceR - voice.svfLowR - q * softClip (voice.svfBandR);
+                        break;
+                    case loopsab::kFilterBP:
+                        sliceL = voice.svfBandL;
+                        sliceR = voice.svfBandR;
+                        break;
+                }
+            }
+        }
+
+        // FOLD: multi-mode wavefolder. At 0 = untouched; at 1 you get
+        // metallic harmonics as the signal keeps folding back on
+        // itself. Blended with the dry so knob=1 isn't a full wipe.
+        // v0.30 — skip per-voice when global toggle is on.
+        // v0.5.0 — mode-aware branching based on voiceFoldTopology.
+        if (engineV2)
+        {
+            if (voice.voiceFold > 0.0001f && ! gfx.fold)
+            {
+                sliceL = voice.osFold[0].process (sliceL, voice.foldShape);
+                sliceR = voice.osFold[1].process (sliceR, voice.foldShape);
+            }
+        }
+        else if (voice.voiceFold > 0.0001f && ! gfx.fold)
+        {
+            const float fd = voice.voiceFold;
+            const float drive = 1.0f + fd * 6.0f;
+            float foldedL, foldedR;
+
+            switch (voice.voiceFoldTopology)
+            {
+                default:
+                case 0:  // Sine fold — smooth
+                    foldedL = std::sin (sliceL * drive * juce::MathConstants<float>::halfPi);
+                    foldedR = std::sin (sliceR * drive * juce::MathConstants<float>::halfPi);
+                    break;
+                case 1:  // Triangle fold — sharper, metallic
+                {
+                    auto triFold = [] (float x) {
+                        // Map to triangle wave: 4 * |((x/4 - floor(x/4 + 0.5))| - 1
+                        const float p = x * 0.25f;
+                        return 4.0f * std::abs (p - std::floor (p + 0.5f)) - 1.0f;
+                    };
+                    foldedL = triFold (sliceL * drive);
+                    foldedR = triFold (sliceR * drive);
+                    break;
+                }
+                case 2:  // Asymmetric — different fold on +/- half
+                {
+                    auto asymFold = [] (float x, float d) {
+                        if (x >= 0.0f)
+                            return std::sin (x * d * juce::MathConstants<float>::halfPi);
+                        else
+                            return -std::sin (-x * d * 0.7f * juce::MathConstants<float>::halfPi);
+                    };
+                    foldedL = asymFold (sliceL, drive);
+                    foldedR = asymFold (sliceR, drive);
+                    break;
+                }
+            }
+            sliceL = (1.0f - fd) * sliceL + fd * foldedL;
+            sliceR = (1.0f - fd) * sliceR + fd * foldedR;
+        }
+
+        // RING MOD: multiply the signal by a sine oscillator for
+        // metallic, inharmonic textures. The knob controls both
+        // depth and frequency — low values give a subtle tremolo,
+        // higher values push into atonal bell/metal territory.
+        // Frequency range: 20 Hz (knob low) to 2 kHz (knob high).
+        // v0.30 — skip per-voice when global toggle is on.
+        if (voice.voiceRingMod > 0.0001f && ! gfx.ringMod)
+        {
+            const float rm = voice.voiceRingMod;
+            // 20 Hz to 2 kHz, optionally snapped to the scale. Worked out once
+            // per fire in ringModHz().
+            const double rmFreq = voice.ringModFreq;
+
+            voice.ringModPhase += rmFreq * juce::MathConstants<double>::twoPi / sampleRate;
+            if (voice.ringModPhase > juce::MathConstants<double>::twoPi)
+                voice.ringModPhase -= juce::MathConstants<double>::twoPi;
+            float mod;
+            if (engineV2)
+                mod = ringWave (voice.voiceRingModWave,
+                                voice.ringModPhase / juce::MathConstants<double>::twoPi,
+                                rmFreq / sampleRate);
+            else switch (voice.voiceRingModWave)
+            {
+                default:
+                case 0:  // Sine — classic
+                    mod = (float) std::sin (voice.ringModPhase);
+                    break;
+                case 1:  // Square — octave-down harshness
+                    mod = (voice.ringModPhase < juce::MathConstants<double>::pi) ? 1.0f : -1.0f;
+                    break;
+                case 2:  // Triangle — mellower
+                {
+                    const double norm = voice.ringModPhase / juce::MathConstants<double>::twoPi;
+                    mod = (float) (4.0 * std::abs (norm - 0.5) - 1.0);
+                    break;
+                }
+                case 3:  // Saw — asymmetric edge
+                {
+                    const double norm = voice.ringModPhase / juce::MathConstants<double>::twoPi;
+                    mod = (float) (2.0 * norm - 1.0);
+                    break;
+                }
+            }
+            // Wet/dry blend: full knob = fully ring-modded
+            sliceL = (1.0f - rm) * sliceL + rm * sliceL * mod;
+            sliceR = (1.0f - rm) * sliceR + rm * sliceR * mod;
+        }
+
+        // SHIMMER: aliased-residual bit-crush. We hold every other
+        // sample to introduce a very specific quant error, then
+        // take the difference (hf residual) and sprinkle it back
+        // on top of the clean signal, scaled by the knob. Result
+        // is a glistening HF sparkle that sits above the original
+        // without muting anything the way CRUNCH does.
+        // v0.5.0 — mode-aware DSP branching based on voiceShimmerOctave.
+        if (engineV2 && voice.voiceShimmer > 0.0001f && voice.voiceShimmerOctave != kShimmerSparkle)
+        {
+            addPitchedShimmer (voice, numChannels, frozen, sliceL, sliceR);
+        }
+        else if (voice.voiceShimmer > 0.0001f)
+        {
+            int period;
+            switch (voice.voiceShimmerOctave)
+            {
+                default:
+                case 0: period = 2; break;   // +1 Oct (every 2nd sample)
+                case 1: period = 4; break;   // +2 Oct (every 4th sample)
+                case 2: period = 2; break;   // -1 Oct (hold for 2, see below)
+                case 3: period = 3; break;   // +5th (every 3rd sample)
+                case 4: period = 2; break;   // +5th/Oct (dual, handled below)
+            }
+
+            if (voice.voiceShimmerOctave == 2)
+            {
+                // -1 Oct: hold each sample for 2 ticks (repeat, creating subharmonic)
+                if ((voice.shimmerCounter % 2) == 0)
+                {
+                    voice.shimmerHeldL = sliceL;
+                    voice.shimmerHeldR = sliceR;
+                }
+                // Use held value directly (replayed = octave-down residual)
+                const float sh = voice.voiceShimmer;
+                const float diffL = voice.shimmerHeldL - sliceL;
+                const float diffR = voice.shimmerHeldR - sliceR;
+                sliceL += diffL * sh * 2.5f;
+                sliceR += diffR * sh * 2.5f;
+            }
+            else if (voice.voiceShimmerOctave == 4)
+            {
+                // +5th/Oct dual: mix of period-3 (fifth) and period-2 (octave) residuals
+                const float sh = voice.voiceShimmer;
+                float aliasL = 0.0f, aliasR = 0.0f;
+
+                if ((voice.shimmerCounter % 2) == 0)
+                {
+                    voice.shimmerHeldL = sliceL;
+                    voice.shimmerHeldR = sliceR;
+                }
+                aliasL += (sliceL - voice.shimmerHeldL) * 0.5f;
+                aliasR += (sliceR - voice.shimmerHeldR) * 0.5f;
+
+                // We need a second held pair for the fifth. Use shimmerHeld2 if it exists,
+                // or reuse shimmerHeld with a different modulo. Check if voice has a second
+                // held pair — if not, just alternate the residual extraction.
+                if ((voice.shimmerCounter % 3) == 0)
+                {
+                    aliasL += (sliceL - voice.shimmerHeldL) * 0.5f;
+                    aliasR += (sliceR - voice.shimmerHeldR) * 0.5f;
+                }
+
+                sliceL += aliasL * sh * 2.5f;
+                sliceR += aliasR * sh * 2.5f;
+            }
+            else
+            {
+                // Standard: sample at period, extract aliased residual
+                if ((voice.shimmerCounter % period) == 0)
+                {
+                    voice.shimmerHeldL = sliceL;
+                    voice.shimmerHeldR = sliceR;
+                }
+                const float sh = voice.voiceShimmer;
+                const float aliasL = sliceL - voice.shimmerHeldL;
+                const float aliasR = sliceR - voice.shimmerHeldR;
+                sliceL += aliasL * sh * 2.5f;
+                sliceR += aliasR * sh * 2.5f;
+            }
+            voice.shimmerCounter++;
+        }
+
+        // SHAPE — bipolar transient control (v0.5.0, was GATE).
+        //
+        // Negative (Soft): Buchla-style LPG. Attack softening via
+        // exponential decay envelope + cascaded LP filter. Produces
+        // squishy vactrol feel; darker as amplitude decays.
+        //
+        // Positive (Snappy): Transient emphasis via one-shot envelope
+        // that boosts the first few ms of each slice, then decays to
+        // unity. Makes attacks pop and punch through.
+        //
+        // Zero = bypass (no processing).
+        if (voice.voiceGate < -0.0001f)
+        {
+            // --- Soft (LPG) side: same Buchla 292 behaviour as old Gate ---
+            const float depth = -voice.voiceGate;  // 0..1
+
+            voice.gateEnvelope *= voice.gateDecayCoeff;   // 300 ms .. 15 ms, set at fire
+            const float env = voice.gateEnvelope;
+
+            const float lpgCoeff = juce::jlimit (0.003f, 1.0f,
+                env * env * env);
+
+            voice.gateLpgL  += lpgCoeff * (sliceL - voice.gateLpgL);
+            voice.gateLpgR  += lpgCoeff * (sliceR - voice.gateLpgR);
+            voice.gateLpg2L += lpgCoeff * (voice.gateLpgL - voice.gateLpg2L);
+            voice.gateLpg2R += lpgCoeff * (voice.gateLpgR - voice.gateLpg2R);
+
+            const float wet = depth;
+            const float dry = 1.0f - wet;
+            sliceL = dry * sliceL + wet * voice.gateLpg2L * env;
+            sliceR = dry * sliceR + wet * voice.gateLpg2R * env;
+        }
+        else if (voice.voiceGate > 0.0001f)
+        {
+            // --- Snappy (transient emphasis) side ---
+            // One-shot envelope starts at (1 + boost) and decays to 1.0.
+            // The boost magnitude scales with knob position: +1 at 50%,
+            // +3 at 100%. Attack time is very short (~1ms) so we're
+            // essentially boosting the first few samples.
+            const float depth = voice.voiceGate;  // 0..1
+            const float maxBoost = 1.0f + depth * 3.0f;
+
+            // gateEnvelope starts at 1.0 (reset on each fire/judder).
+            // We use it as the "boost envelope" that fades 1→0.
+            voice.gateEnvelope *= voice.gateDecayCoeff;   // 8 ms .. 0.8 ms, set at fire
+            const float envGain = 1.0f + voice.gateEnvelope * (maxBoost - 1.0f);
+
+            sliceL *= envGain;
+            sliceR *= envGain;
+        }
+
+        // STUTTER: micro-loop buffer repeat. Captures a tiny window
+        // of the processed slice and loops it for a glitch-hop
+        // buffer-freeze effect. Higher knob values = smaller loop
+        // window = faster, buzzier repeats.
+        //
+        // v0.23 — gentler curve so the knob stays musical across
+        // the full range. 0% ~ 90ms, 50% ~ 20ms, 100% ~ 4ms.
+        // A short crossfade at the loop boundary kills the click.
+        if (voice.voiceStutter > 0.0001f)
+        {
+            if (voice.stutterLoopLen == 0)
+            {
+                // Quadratic curve: most of the travel is in the
+                // musically useful 10-90ms range.
+                const float t = voice.voiceStutter;
+                const float minLen = (float) sampleRate * 0.004f;  // 4ms floor
+                const float maxLen = (float) juce::jmin (
+                    (int) (sampleRate * 0.093),
+                    PlaybackVoice::kStutterBufSize - 1);
+                const float range = maxLen - minLen;
+                voice.stutterLoopLen = juce::jmax (
+                    (int) minLen,
+                    (int) (maxLen - range * t * t));
+                voice.stutterWritePos  = 0;
+                voice.stutterReadPos   = 0;
+                voice.stutterCaptured  = false;
+            }
+
+            if (! voice.stutterCaptured)
+            {
+                // Capture phase: write incoming audio into the
+                // micro-loop buffer until we've filled the window.
+                voice.stutterBuf[0][voice.stutterWritePos] = sliceL;
+                voice.stutterBuf[1][voice.stutterWritePos] = sliceR;
+                if (++voice.stutterWritePos >= voice.stutterLoopLen)
+                    voice.stutterCaptured = true;
+            }
+            else
+            {
+                // Playback phase: loop the captured buffer with a
+                // short crossfade (last 32 samples) to kill clicks
+                // at the loop seam.
+                const int fadeLen = juce::jmin (32, voice.stutterLoopLen / 4);
+                const int distToEnd = voice.stutterLoopLen - voice.stutterReadPos;
+
+                float sL = voice.stutterBuf[0][voice.stutterReadPos];
+                float sR = voice.stutterBuf[1][voice.stutterReadPos];
+
+                if (fadeLen > 1 && distToEnd <= fadeLen)
+                {
+                    // Crossfade: blend current position with the
+                    // start of the loop so the seam is inaudible.
+                    const float fade = (float) distToEnd / (float) fadeLen;
+                    const int   wrapPos = fadeLen - distToEnd;
+                    sL = sL * fade + voice.stutterBuf[0][wrapPos] * (1.0f - fade);
+                    sR = sR * fade + voice.stutterBuf[1][wrapPos] * (1.0f - fade);
+                }
+
+                sliceL = sL;
+                sliceR = sR;
+                if (++voice.stutterReadPos >= voice.stutterLoopLen)
+                {
+                    // The seam has already faded into the first fadeLen samples,
+                    // so carry on after them instead of playing them twice.
+                    voice.stutterReadPos = engineV2 ? fadeLen : 0;
+
+                    // v0.5.0 — stutter window modes
+                    if (voice.voiceStutterWindow == 1 && voice.totalSamples > 0)
+                    {
+                        // Decaying: shrink loop by ~10% each cycle (min 64 samples)
+                        voice.stutterLoopLen = juce::jmax (64, (int)(voice.stutterLoopLen * 0.88f));
+                    }
+                    else if (voice.voiceStutterWindow == 2 && voice.totalSamples > 0)
+                    {
+                        // Growing: grow loop by ~15% each cycle (max = buffer size - 1)
+                        voice.stutterLoopLen = juce::jmin (PlaybackVoice::kStutterBufSize - 1,
+                                                           (int)(voice.stutterLoopLen * 1.18f));
+                    }
+                }
+            }
+        }
+
+        // CHAOS: per-sample glitch roll. At low values you get
+        // occasional clicks and holds; at high values the slice
+        // disintegrates into tracker-broken static. Deliberately
+        // destructive — pair with low MIX to sprinkle rather than
+        // bury.
+        if (voice.voiceChaos > 0.0001f)
+        {
+            const float chaosAmt = voice.voiceChaos;
+
+            switch (voice.voiceChaosDistribution)
+            {
+                default:
+                case 0:  // Uniform — original behaviour
+                {
+                    const float rollThresh = chaosAmt * chaosAmt * 0.25f;
+                    if (rng.nextFloat() < rollThresh)
+                    {
+                        const int action = rng.nextInt (4);
+                        if (action == 0)
+                        {
+                            sliceL = voice.chaosHeldL;
+                            sliceR = voice.chaosHeldR;
+                        }
+                        else if (action == 1)
+                        {
+                            sliceL = 0.0f;
+                            sliceR = 0.0f;
+                        }
+                        else if (action == 2)
+                        {
+                            sliceL = -sliceL;
+                            sliceR = -sliceR;
+                        }
+                        else
+                        {
+                            voice.readPos += (double) (rng.nextInt (32) - 16);
+                        }
+                    }
+                    break;
+                }
+                case 1:  // Gaussian — clustered centre, occasional wild spikes
+                {
+                    // Box-Muller: generate gaussian from two uniforms
+                    const float u1 = juce::jmax (0.0001f, rng.nextFloat());
+                    const float u2 = rng.nextFloat();
+                    const float gauss = std::sqrt (-2.0f * std::log (u1)) * std::cos (juce::MathConstants<float>::twoPi * u2);
+                    const float rollThresh = chaosAmt * chaosAmt * 0.15f;
+                    if (std::abs (gauss) * rollThresh > rng.nextFloat())
+                    {
+                        // Higher gauss values = wilder action
+                        if (std::abs (gauss) > 2.0f)
+                            voice.readPos += (double) (rng.nextInt (64) - 32);
+                        else if (std::abs (gauss) > 1.0f)
+                            { sliceL = -sliceL; sliceR = -sliceR; }
+                        else
+                            { sliceL = voice.chaosHeldL; sliceR = voice.chaosHeldR; }
+                    }
+                    break;
+                }
+                case 2:  // Drunk Walk — Brownian motion, smooth wandering
+                {
+                    const float step = (rng.nextFloat() - 0.5f) * chaosAmt * 0.1f;
+                    voice.chaosDrunkValue = juce::jlimit (-1.0f, 1.0f, voice.chaosDrunkValue + step);
+                    const float drunk = voice.chaosDrunkValue;
+                    // Apply as a smooth pitch/gain modulation rather than glitchy actions
+                    const float gainMod = 1.0f + drunk * chaosAmt * 0.5f;
+                    sliceL *= gainMod;
+                    sliceR *= gainMod;
+                    // Subtle read position drift
+                    voice.readPos += (double) drunk * (double) chaosAmt * 0.5;
+                    break;
+                }
+                case 3:  // Bipolar Snap — hard ±1 only, dramatic on/off glitching
+                {
+                    const float rollThresh = chaosAmt * chaosAmt * 0.3f;
+                    if (rng.nextFloat() < rollThresh)
+                    {
+                        // Binary: either full mute or full polarity flip
+                        if (rng.nextBool())
+                            { sliceL = 0.0f; sliceR = 0.0f; }
+                        else
+                            { sliceL = -sliceL; sliceR = -sliceR; }
+                    }
+                    break;
+                }
+            }
+            voice.chaosHeldL = sliceL;
+            voice.chaosHeldR = sliceR;
+        }
+
+        // Apply per-repeat decay tail. currentGain only changes on
+        // judder retrigger boundaries, so within a single sub-hit
+        // the gain is constant — which gives the discrete
+        // tape-echo-step feel rather than a smooth envelope.
+        //
+        // v0.6.0 — Decay curve shapes the overall voice envelope:
+        //   Linear (0):      default — flat gain per judder step
+        //   Exponential (1): faster initial drop, slower tail
+        //   Logarithmic (2): sustains then drops sharply at end
+        //   Gate (3):        full volume, instant cut (no fade)
+        {
+            float envGain = voice.currentGain;
+            if (voice.voiceDecayCurve != 0 && voice.totalSamples > 0)
+            {
+                const float progress = 1.0f - (float) voice.samplesRemaining
+                                              / (float) voice.totalSamples;
+                switch (voice.voiceDecayCurve)
+                {
+                    case 1:  // Exponential — fast drop, slow tail
+                    {
+                        // Reshape: gain = currentGain * (1 - progress)^2
+                        const float curve = (1.0f - progress) * (1.0f - progress);
+                        envGain = voice.currentGain * curve;
+                        break;
+                    }
+                    case 2:  // Logarithmic — sustains then drops
+                    {
+                        // Reshape: gain = currentGain * sqrt(1 - progress)
+                        const float curve = std::sqrt (juce::jmax (0.0f, 1.0f - progress));
+                        envGain = voice.currentGain * curve;
+                        break;
+                    }
+                    case 3:  // Gate — full volume, no fade
+                    {
+                        envGain = 1.0f;
+                        break;
+                    }
+                    default:
+                        break;
+                }
+            }
+            sliceL *= envGain;
+            sliceR *= envGain;
+        }
+
+        // v0.30 — anti-click micro-fade. Ramps 0→1 over
+        // kAntiClickSamples at voice start, and 1→0 at voice end,
+        // avoiding the hard discontinuity that causes clicks at
+        // slice boundaries and on voice-steal.
+        {
+            if (engineV2)
+            {
+                // Short raised-cosine edges. The gain is applied at the mix
+                // point, where the dry signal takes the other half of the
+                // crossfade.
+                float e = 1.0f;
+                if (voice.fadeInPos < voice.fadeSamples)
+                    e = riseCurve ((float) ++voice.fadeInPos / (float) voice.fadeSamples);
+                if (voice.releasing)
+                    e *= 1.0f - riseCurve ((float) ++voice.releasePos / (float) voice.fadeSamples);
+                voice.fadeGain = e;
+            }
+            else
+            {
+                constexpr float step = 1.0f / (float) PlaybackVoice::kAntiClickSamples;
+                if (voice.fadingIn)
+                {
+                    voice.fadeGain += step;
+                    if (voice.fadeGain >= 1.0f)
+                    {
+                        voice.fadeGain = 1.0f;
+                        voice.fadingIn = false;
+                    }
+                }
+                // Fade-out near the end of the voice's lifetime.
+                if (voice.samplesRemaining <= PlaybackVoice::kAntiClickSamples)
+                    voice.fadeGain = (float) voice.samplesRemaining * step;
+
+                sliceL *= voice.fadeGain;
+                sliceR *= voice.fadeGain;
+            }
+        }
+
+        // WOW/FLUTTER: accumulate a per-sample rate deviation on
+        // top of the baked voice.rate. Phases advance in
+        // output-sample time (not source-sample time) so the
+        // wobble stays at a musical frequency regardless of how
+        // pitched or reversed the voice is.
+        // TAPE — combined wow (slow drift) + flutter (fast wobble).
+        // v0.24 — range scaled so full knob = ~55% of original max.
+        // Low values give gentle wow drift suitable for pads; higher
+        // values layer flutter on top. No hiss — that's gone.
+        double rateMod = 1.0;
+        if (voice.voiceTape > 0.0001f)
+        {
+            // v0.7.0 — squared curve so low knob values are much more
+            // subtle. At 10% knob the deviation is now ~10x gentler than
+            // before; full clockwise is unchanged.
+            const float t = voice.voiceTape * voice.voiceTape * 0.75f;
+
+            // Mode-aware wow/flutter blend
+            float wowAmount = 1.0f;       // multiplier on wow contribution
+            float flutterGate = 0.3f;     // knob threshold where flutter kicks in
+            float wowDepth = 0.03;        // wow deviation at max
+            float flutterDepth = 0.12;    // flutter deviation at max
+
+            switch (voice.voiceTapeMode)
+            {
+                default:
+                case 0:  // Classic — default blend
+                    break;
+                case 1:  // Wow Only — no flutter
+                    flutterGate = 99.0f;  // flutter never kicks in
+                    wowDepth = 0.045;     // slightly wider wow range
+                    break;
+                case 2:  // Flutter Only — no wow
+                    wowAmount = 0.0f;
+                    flutterGate = 0.0f;   // flutter from zero
+                    flutterDepth = 0.15;
+                    break;
+                case 3:  // Extreme — both maxed with wider deviation
+                    wowDepth = 0.06;
+                    flutterGate = 0.1f;
+                    flutterDepth = 0.25;
+                    break;
+            }
+
+            // Slow drift (wow)
+            if (wowAmount > 0.0f)
+            {
+                const double wowHz = 0.7;
+                voice.tapeWowPhase += wowHz * juce::MathConstants<double>::twoPi / sampleRate;
+                if (voice.tapeWowPhase > juce::MathConstants<double>::twoPi)
+                    voice.tapeWowPhase -= juce::MathConstants<double>::twoPi;
+                rateMod += std::sin (voice.tapeWowPhase) * (double) t * wowDepth * (double) wowAmount;
+            }
+
+            // Fast wobble (flutter)
+            const float flutterAmt = juce::jmax (0.0f, (t - flutterGate) / 0.25f);
+            if (flutterAmt > 0.0001f)
+            {
+                const double flutterHz = 7.0;
+                voice.tapeFlutterPhase += flutterHz * juce::MathConstants<double>::twoPi / sampleRate;
+                if (voice.tapeFlutterPhase > juce::MathConstants<double>::twoPi)
+                    voice.tapeFlutterPhase -= juce::MathConstants<double>::twoPi;
+                rateMod += std::sin (voice.tapeFlutterPhase) * (double) flutterAmt * flutterDepth;
+            }
+        }
+
+        // VARISPEED: mode-aware tempo modulation. The slice starts at full
+        // speed and varies according to the selected curve. The knob
+        // controls the depth: low = subtle slowdown, high = full
+        // stop by the end. Negative rate (reversed) is preserved.
+        // v0.5.0 — mode-aware branching based on voiceVarispeedCurve.
+        if (voice.voiceVarispeed > 0.0001f && voice.totalSamples > 0)
+        {
+            // Progress through the slice: 0 = start, 1 = end
+            const float progress = 1.0f - (float) voice.samplesRemaining
+                                          / (float) voice.totalSamples;
+            const float vs = voice.voiceVarispeed;
+            float curve;
+
+            switch (voice.voiceVarispeedCurve)
+            {
+                default:
+                case 0:  // Linear — constant deceleration
+                    curve = progress;
+                    break;
+                case 1:  // Exponential — DJ brake (fast then crawl)
+                    curve = progress * progress;
+                    break;
+                case 2:  // Sudden — full speed then drop at end
+                    curve = progress < 0.8f ? 0.0f : (progress - 0.8f) * 5.0f;
+                    break;
+            }
+            const float speedMult = 1.0f - vs * curve;
+            rateMod *= (double) juce::jmax (0.01f, speedMult);
+        }
+
+        // Advance read position, including tape + varispeed deviation.
+        // When stretch is active, the grain engine handles its own
+        // source position internally — but we still advance readPos
+        // so feedback / judder retrig use a sensible location.
+        if (voice.voiceStretch > 0.0001f)
+        {
+            voice.readPos = voice.stretchSourcePos;
+        }
+        else
+        {
+            voice.readPos += voice.rate * rateMod;
+            if (voice.readPos >= (double) circularBufferSize)
+                voice.readPos -= (double) circularBufferSize;
+            if (voice.readPos < 0.0)
+                voice.readPos += (double) circularBufferSize;
+
+            if (engineV2)
+            {
+                const double safe = behindWriteHead (voice.readPos, frozen);
+                if (safe != voice.readPos && frozen && voice.judderXfadeRemaining <= 0)
+                {
+                    // Frozen buffer and nothing left to read: loop the slice.
+                    voice.judderOldReadPos     = safe;
+                    voice.judderOldRate        = voice.rate;
+                    voice.judderOldGain        = voice.currentGain;
+                    voice.judderXfadeRemaining = voice.fadeSamples;
+                    voice.readPos              = voice.retrigStartPos;
+                }
+                else
+                    voice.readPos = safe;
+            }
+        }
+
+        voice.crushState.sampleCounter++;
+
+        // Judder: when the countdown hits zero, jump back to the
+        // slice start, apply the per-judder Slide, and refill.
+        // v0.43 — crossfade: save old readPos/rate so we can blend
+        // old tail → new start over kAntiClickSamples.
+        if (voice.juddersRemaining > 0)
+        {
+            if (--voice.judderCountdown <= 0)
+            {
+                voice.judderOldReadPos     = voice.readPos;
+                voice.judderOldRate        = voice.rate;
+                voice.judderOldGain        = voice.currentGain;
+                voice.judderXfadeRemaining = engineV2 ? voice.fadeSamples
+                                                          : PlaybackVoice::kJudderXfadeSamples;
+
+                voice.readPos         = voice.retrigStartPos;
+
+                // SLIDE: mode-aware curve applied on each judder retrig.
+                // v0.5.0 — voiceSlideCurve shapes how the slide pitch bend
+                // evolves across judder hits.
+                if (voice.juddersRemaining > 1)
+                {
+                    // Progress through the judder sequence (not the audio):
+                    // 0 = first judder, 1 = last judder
+                    const int totalJudders = (int) voice.juddersRemaining;  // remaining + 1 for current
+                    const int judderIdx = totalJudders - (int) voice.juddersRemaining;
+                    const float progress = (totalJudders > 1)
+                        ? (float) judderIdx / (float) (totalJudders - 1)
+                        : 0.0f;
+
+                    float shaped;
+                    switch (voice.voiceSlideCurve)
+                    {
+                        default:
+                        case 0:  // Linear — consistent slide per judder
+                            shaped = progress;
+                            break;
+                        case 1:  // Exponential — accelerating slide
+                            shaped = progress * progress;
+                            break;
+                        case 2:  // Log — decelerating slide (front-loaded)
+                            shaped = 1.0f - (1.0f - progress) * (1.0f - progress);
+                            break;
+                        case 3:  // S-Curve — slow-fast-slow envelope
+                            shaped = progress < 0.5f
+                                   ? 2.0f * progress * progress
+                                   : 1.0f - 2.0f * (1.0f - progress) * (1.0f - progress);
+                            break;
+                    }
+                    // Interpolate between 1.0 (start) and slideFactor (end)
+                    const double slideNow = 1.0 + (voice.slideFactor - 1.0) * (double) shaped;
+                    voice.rate *= slideNow;
+                }
+                else
+                {
+                    // Single judder, apply full slide
+                    voice.rate *= voice.slideFactor;
+                }
+
+                voice.currentGain    *= voice.decayPerJudder;
+                voice.gateEnvelope    = 1.0f;  // v0.22 — LPG re-ping on each judder hit
+
+                // v0.5.0 — Judder shape determines next interval
+                switch (voice.voiceJudderShape)
+                {
+                    default:
+                    case 0:  // Even — fixed interval
+                        voice.judderCountdown = voice.judderIntervalSamples;
+                        break;
+                    case 1:  // Accelerating — intervals shrink
+                    {
+                        const int total = voice.totalSamples;
+                        const int remaining = voice.juddersRemaining;
+                        // Progressive shortening: each interval is shorter than the last
+                        const float ratio = (remaining > 0) ? (float) remaining / (float) (remaining + 1) : 0.5f;
+                        voice.judderCountdown = juce::jmax (64, (int) (voice.judderIntervalSamples * ratio * 1.5f));
+                        break;
+                    }
+                    case 2:  // Decelerating — intervals grow (bouncing ball)
+                    {
+                        const int remaining = voice.juddersRemaining;
+                        const float ratio = (remaining > 0) ? (float) (remaining + 2) / (float) (remaining + 1) : 2.0f;
+                        voice.judderCountdown = juce::jmax (64, (int) (voice.judderIntervalSamples * ratio * 0.7f));
+                        break;
+                    }
+                    case 3:  // Random — jittered timing
+                    {
+                        const float jitter = 0.5f + rng.nextFloat();  // 0.5x to 1.5x
+                        voice.judderCountdown = juce::jmax (64, (int) (voice.judderIntervalSamples * jitter));
+                        break;
+                    }
+                }
+                voice.juddersRemaining--;
+            }
+        }
+
+        if (engineV2)
+        {
+            // Overrun by one fade so the next slice crossfades with real audio.
+            if (voice.samplesRemaining > 0 && --voice.samplesRemaining == 0)
+                voice.releasing = true;
+            if (voice.releasing && voice.releasePos >= voice.fadeSamples)
+                voice.active = false;
+        }
+        else if (--voice.samplesRemaining <= 0)
+            voice.active = false;
+    }
+
+    // 3b. STEREO — mode-dependent spatial processing.
+    //     The knob (voiceStereo) controls depth; the mode (cached
+    //     at fire time) selects the algorithm.
+    if (voiceActive && voice.voiceStereo > 0.0001f && numChannels > 1)
+    {
+        const float s = voice.voiceStereo;
+
+        switch (voice.stereoModeCache)
+        {
+            default:
+            case kStereoRandom:    // fixed random pan per fire
+            case kStereoPingPong:  // alternating L/R per fire
+            {
+                const float pan = voice.stereoPan * s;
+                const float gainL = juce::jlimit (0.0f, 1.0f, 1.0f - juce::jmax (0.0f,  pan));
+                const float gainR = juce::jlimit (0.0f, 1.0f, 1.0f - juce::jmax (0.0f, -pan));
+                sliceL *= gainL;
+                sliceR *= gainR;
+                break;
+            }
+            case kStereoAutoPan:   // LFO sweep during playback
+            {
+                const double lfoHz = 0.5 + (double) s * 1.5;
+                voice.stereoLfoPhase += lfoHz * juce::MathConstants<double>::twoPi / sampleRate;
+                if (voice.stereoLfoPhase > juce::MathConstants<double>::twoPi)
+                    voice.stereoLfoPhase -= juce::MathConstants<double>::twoPi;
+                const float pan = (float) std::sin (voice.stereoLfoPhase) * s;
+                const float gainL = juce::jlimit (0.0f, 1.0f, 1.0f - juce::jmax (0.0f,  pan));
+                const float gainR = juce::jlimit (0.0f, 1.0f, 1.0f - juce::jmax (0.0f, -pan));
+                sliceL *= gainL;
+                sliceR *= gainR;
+                break;
+            }
+            case kStereoHaas:      // micro-delay on one channel
+            {
+                // v0.43 — rewritten to use a tiny ring buffer instead
+                // of reading raw from the circular buffer. The old
+                // approach jumped on judder retrigger because it read
+                // from voice.readPos which resets abruptly. Now we
+                // delay the already-crossfaded slice signal, which is
+                // click-free.
+                const int delaySamples = voice.stereoHaasSamples;
+                if (delaySamples > 0 && delaySamples < PlaybackVoice::kHaasDelayMax)
+                {
+                    // Write current sample into the Haas ring buffer
+                    voice.haasBuffer[0][voice.haasWritePos] = sliceL;
+                    voice.haasBuffer[1][voice.haasWritePos] = sliceR;
+                    int readIdx = voice.haasWritePos - delaySamples;
+                    if (readIdx < 0) readIdx += PlaybackVoice::kHaasDelayMax;
+                    if (voice.stereoPan > 0.0f)
+                        sliceR = voice.haasBuffer[1][readIdx];
+                    else
+                        sliceL = voice.haasBuffer[0][readIdx];
+                    voice.haasWritePos = (voice.haasWritePos + 1) % PlaybackVoice::kHaasDelayMax;
+                }
+                break;
+            }
+        }
+    }
+
+    // v0.5.0 — Recombine frequency split: add the untouched band
+    // back so that only one frequency region was processed by FX.
+    if (voiceActive && splitMode != 0)
+    {
+        sliceL += freqSplitDryL;
+        sliceR += freqSplitDryR;
+    }
+
+    outL = sliceL;
+    outR = sliceR;
+}
+
+void LoopSaboteurProcessor::releaseVoice() noexcept
+{
+    if (! voice.active) return;
+    if (engineV2)
+    {
+        if (! voice.releasing)
+        {
+            voice.releasing  = true;
+            voice.releasePos = 0;
+        }
+        return;
+    }
+    voice.samplesRemaining = juce::jmin (voice.samplesRemaining, PlaybackVoice::kAntiClickSamples);
+    voice.fadingIn = false;
+}
+
+// Returns pos, moved back if it is about to pass the newest recorded sample.
+double LoopSaboteurProcessor::behindWriteHead (double pos, bool /*frozen*/) const noexcept
+{
+    constexpr double margin = 3.0;      // cubic interpolation looks two samples ahead
+    constexpr double ahead  = 4096.0;   // how far past the head still counts as "just passed it"
+    const double size = (double) circularBufferSize;
+
+    double d = (double) writePos - pos;
+    if (d < 0.0)   d += size;
+    if (d >= size) d -= size;
+    if (d >= margin && d <= size - ahead)
+        return pos;
+
+    const double p = (double) writePos - margin;
+    return p < 0.0 ? p + size : p;
+}
+
+// RING MOD knob to carrier frequency: 20 Hz to 2 kHz, optionally on the scale.
+double LoopSaboteurProcessor::ringModHz (float amount, bool quantise) const noexcept
+{
+    const double hz = 20.0 * std::pow (100.0, (double) amount);
+    if (! quantise) return hz;
+    const int   root  = (int) std::round (pScaleRoot->load());
+    const int   scale = (int) std::round (pScaleType->load());
+    const float note  = 69.0f + 12.0f * std::log2 ((float) hz / 440.0f);
+    return 440.0 * std::pow (2.0, ((double) snapSemitonesToScale (note, root, scale) - 69.0) / 12.0);
+}
+
+// Shimmer: a pitch-shifted copy of the slice, read straight from the capture
+// buffer by two overlapping taps that sweep towards the read head.
+void LoopSaboteurProcessor::addPitchedShimmer (PlaybackVoice& v, int numChannels, bool frozen,
+                                               float& l, float& r) noexcept
+{
+    const double window = sampleRate * 0.06;
+    const double base   = v.voiceStretch > 0.0001f ? v.stretchSourcePos : v.readPos;
+    const double dir    = v.rate < 0.0 ? -1.0 : 1.0;
+    const double speed  = juce::jlimit (0.05, 8.0, std::abs (v.rate));
+
+    double ratios[2] = { 2.0, 0.0 };
+    switch (v.voiceShimmerOctave)
+    {
+        case kShimmerUp2:      ratios[0] = 4.0; break;
+        case kShimmerDown1:    ratios[0] = 0.5; break;
+        case kShimmerFifth:    ratios[0] = 1.4983070768766815; break;
+        case kShimmerFifthOct: ratios[0] = 1.4983070768766815; ratios[1] = 2.0; break;
+        default: break;
+    }
+
+    float sumL = 0.0f, sumR = 0.0f;
+    for (const double ratio : ratios)
+    {
+        if (ratio <= 0.0) continue;
+        const double sweep = (ratio - 1.0) * speed * window;
+        for (int tap = 0; tap < 2; ++tap)
+        {
+            double ph = v.shimmerPhase + 0.5 * tap;
+            if (ph >= 1.0) ph -= 1.0;
+            const float win = 0.5f - 0.5f * std::cos ((float) ph * juce::MathConstants<float>::twoPi);
+            const double lag = sweep > 0.0 ? sweep * (1.0 - ph) : -sweep * ph;
+            double pos = base - dir * lag;
+            if (pos < 0.0) pos += circularBufferSize;
+            if (pos >= circularBufferSize) pos -= circularBufferSize;
+            pos = behindWriteHead (pos, frozen);
+            const float a = readBufferInterp (0, pos, kInterpCubic);
+            sumL += win * a;
+            sumR += win * (numChannels > 1 ? readBufferInterp (1, pos, kInterpCubic) : a);
+        }
+    }
+    v.shimmerPhase += 1.0 / window;
+    if (v.shimmerPhase >= 1.0) v.shimmerPhase -= 1.0;
+
+    const float g = v.voiceShimmer * v.currentGain * (ratios[1] > 0.0 ? 0.55f : 0.8f);
+    l += sumL * g;
+    r += sumR * g;
+}
+
+// ----------------------------------------------------------------------------
+//  FX on Dry (engine 2). Settings follow the Act that is playing, including its
+//  p-locks and MODs, never the tab that happens to be open.
+// ----------------------------------------------------------------------------
+void LoopSaboteurProcessor::updateGlobalFx (const GfxFlags& flags, int act, int step) noexcept
+{
+    auto& g = gfxState;
+    g.on = flags;
+    if (! flags.any()) return;   // fading out: keep the last settings
+
+    if (act == g.act && step == g.step && --g.countdown > 0)
+        return;
+    g.countdown = 32;
+    const bool fresh = g.blend <= 0.0f;
+    g.act = act; g.step = step;
+
+    g.p = act >= 0 ? paramsFromScene (act) : paramsForSelected();
+    if (step >= 0) applyStepLocks (g.p, step);
+
+    const float k = fresh ? 1.0f : 0.35f;
+    g.drive += k * (g.p.drive   - g.drive);
+    g.fold  += k * (g.p.fold    - g.fold);
+    g.ring  += k * (g.p.ringMod - g.ring);
+    g.tone  += k * (g.p.tone    - g.tone);
+    g.res   += k * (g.p.res     - g.res);
+    if (fresh)
+    {
+        g.mix = g.p.mix * g.p.globalMix;
+        g.toneFilter.reset();
+        g.crush.reset();
+        g.rampDrive = g.rampTone = g.rampRing = g.rampFold = g.rampCrush = 0.0f;
+        for (auto& o : g.osDrive) o.reset();
+        for (auto& o : g.osFold)  o.reset();
+    }
+    // Settle exactly, so Tone at centre really is bypass.
+    if (std::abs (g.tone - g.p.tone) < 1.0e-4f) g.tone = g.p.tone;
+    if (std::abs (g.res  - g.p.res)  < 1.0e-4f) g.res  = g.p.res;
+
+    g.driveShape.set (g.drive, g.p.driveType);
+    g.foldShape .set (g.fold,  g.p.foldTopology);
+    g.toneFilter.set (juce::jlimit (0, (int) kNumFilterModes - 1, g.p.filterMode), g.tone, g.res, sampleRate);
+    g.ringFreq = ringModHz (g.ring, g.p.ringModQuant);
+}
+
+void LoopSaboteurProcessor::processGlobalFx (float& l, float& r) noexcept
+{
+    auto& g = gfxState;
+    const float step = 1.0f / (float) juce::jmax (16.0, sampleRate * 0.002);
+    auto ramp = [step] (float& v, bool on)
+    {
+        v = juce::jlimit (0.0f, 1.0f, v + (on ? step : -step));
+        return v > 0.0f;
+    };
+
+    if (ramp (g.rampDrive, g.on.drive) && g.drive > 0.0001f)
+    {
+        l += g.rampDrive * (g.osDrive[0].process (l, g.driveShape) - l);
+        r += g.rampDrive * (g.osDrive[1].process (r, g.driveShape) - r);
+    }
+    if (ramp (g.rampTone, g.on.tone))
+    {
+        float fl = l, fr = r;
+        g.toneFilter.process (fl, fr);
+        l += g.rampTone * (fl - l);
+        r += g.rampTone * (fr - r);
+    }
+    if (ramp (g.rampFold, g.on.fold) && g.fold > 0.0001f)
+    {
+        l += g.rampFold * (g.osFold[0].process (l, g.foldShape) - l);
+        r += g.rampFold * (g.osFold[1].process (r, g.foldShape) - r);
+    }
+    if (ramp (g.rampRing, g.on.ringMod) && g.ring > 0.0001f)
+    {
+        const double inc = g.ringFreq / sampleRate;
+        g.ringPhase += inc;
+        if (g.ringPhase >= 1.0) g.ringPhase -= 1.0;
+        const float gain = 1.0f + g.rampRing * g.ring * (ringWave (g.p.ringModWave, g.ringPhase, inc) - 1.0f);
+        l *= gain;
+        r *= gain;
+    }
+    if (ramp (g.rampCrush, g.on.crush))
+    {
+        float cl = l, cr = r;
+        applyCrunch (cl, cr, g.p.crunch, g.p.crushRate, g.crush, g.p.crushAA, g.p.crushMu);
+        g.crush.sampleCounter++;
+        l += g.rampCrush * (cl - l);
+        r += g.rampCrush * (cr - r);
+    }
+}
+
+void LoopSaboteurProcessor::resetDspState() noexcept
+{
+    voice     = {};
+    tailVoice = {};
+    smearBuffer.clear();
+    smearApStateL = smearApStateR = 0.0f;
+    smearFeedAmount = 0.0f;
+    smearSend = smearSendTarget = smearMixNow = smearMixTarget = 0.0f;
+    smearModeBaked = 0;
+    globalCrushState.reset();
+    globalSvfLowL = globalSvfBandL = globalSvfLowR = globalSvfBandR = 0.0f;
+    gfxState = {};
+    limiterHold = 0.0f;
+    outputStage.reset();
+}
+
+void LoopSaboteurProcessor::setEngineVersion (int v) noexcept
+{
+    v = juce::jlimit (kEngineClassic, kEngineNew, v);
+    const int old = engineVersion.exchange (v);
+
+    // Engine 2 turned "+1 Oct" into a real octave. Acts that were made with
+    // the original keep that sound under its new name.
+    if (old == kEngineClassic && v == kEngineNew)
+        for (auto& s : scenes)
+            if (s.shimmerOctave.load() == kShimmerUp1 && s.shimmer.load() > 0.0f)
+                s.shimmerOctave.store (kShimmerSparkle);
+}
+
+// ----------------------------------------------------------------------------
+//  Act switching from MIDI and automation
+// ----------------------------------------------------------------------------
+void LoopSaboteurProcessor::requestAct (int act) noexcept
+{
+    act = juce::jlimit (0, kNumScenes - 1, act);
+    if (act == selectedScene.load()) return;
+    actSyncPending.store (true);      // before the switch, so stale knobs are never used
+    selectedScene.store (act);
+}
+
+void LoopSaboteurProcessor::handleMidi (const juce::MidiMessage& m) noexcept
+{
+    if (m.isProgramChange())
+    {
+        if (m.getProgramChangeNumber() < kNumScenes)
+        {
+            requestAct (m.getProgramChangeNumber());
+            actParamToHost.store (m.getProgramChangeNumber());
+        }
+    }
+    else if (m.isNoteOnOrOff())
+    {
+        const int act = m.getNoteNumber() - kMidiActBaseNote;
+        if (act < 0 || act >= kNumScenes) return;
+        if (m.isNoteOn())
+        {
+            midiHeldMask |= (1 << act);
+            midiHeldAct = act;
+            requestAct (act);
+            actParamToHost.store (act);
+        }
+        else
+        {
+            midiHeldMask &= ~(1 << act);
+            if (midiHeldAct == act)
+            {
+                midiHeldAct = -1;
+                for (int i = 0; i < kNumScenes; ++i)
+                    if ((midiHeldMask & (1 << i)) != 0) midiHeldAct = i;
+            }
+        }
+    }
+    else if (m.isAllNotesOff() || m.isAllSoundOff())
+    {
+        midiHeldMask = 0;
+        midiHeldAct  = -1;
+    }
+}
+
+// ----------------------------------------------------------------------------
 //  Audio processing
 // ----------------------------------------------------------------------------
 void LoopSaboteurProcessor::processBlock (juce::AudioBuffer<float>& buffer,
@@ -4422,6 +6314,14 @@ void LoopSaboteurProcessor::processBlock (juce::AudioBuffer<float>& buffer,
     // supported but broke the moment we opened up 1→2.
     for (int ch = getTotalNumInputChannels(); ch < getTotalNumOutputChannels(); ++ch)
         buffer.copyFrom (ch, 0, buffer, 0, 0, numSamples);
+
+    engineV2 = engineVersion.load() >= kEngineNew;
+    const float smoothK    = 1.0f - std::exp (-1.0f / (float) (sampleRate * 0.010));
+    const float bypassStep = 1.0f / (float) juce::jmax (1.0, sampleRate * 0.010);
+    const float edgeStep   = 1.0f / (float) juce::jmax (16.0, sampleRate * 0.002);
+    const float holdDecay  = std::exp (-1.0f / (float) (sampleRate * 0.050));
+    auto       midiIt  = midiMessages.cbegin();
+    const auto midiEnd = midiMessages.cend();
 
     // --- transport info -------------------------------------------------
     double bpm       = 120.0;
@@ -4512,22 +6412,13 @@ void LoopSaboteurProcessor::processBlock (juce::AudioBuffer<float>& buffer,
 
     // v0.30 — debug force-fire: immediately fire a voice with knob values.
     if (dbgForceFire.exchange (false))
-        fireVoice (paramsFromKnobs(), samplesPerQuarter);
+        fireVoice (paramsForSelected(), samplesPerQuarter);
 
     // v0.30 — cache the global-FX toggles once per block. These are
     // UI-driven bools (not automatable) so per-block is fine.
     // v0.9.1 — crushAll is per-Act. Resolved alongside the other
     // FX-on-dry flags: seq off → selected scene, seq on → active step.
-    bool gfxCrush = false;
-
-    // v0.9.1 — FX-on-Dry flags are per-Act. When the sequencer is on,
-    // resolve them from the Act on the currently-playing step so they
-    // follow the sequence rather than persisting from the selected tab.
-    // When seq is off, use the selected scene. Initialised here as a
-    // default; updated inside the sample loop when activeSceneForFire
-    // is known.
-    bool gfxDrive = false, gfxTone = false, gfxRingMod = false;
-    bool gfxFold = false,  gfxRingModQuant = false;
+    GfxFlags gfx;
     int  gfxSceneIdx = -1;  // tracks which scene the flags were last read from
 
     auto resolveGfxFlags = [&] (int sIdx) {
@@ -4535,32 +6426,46 @@ void LoopSaboteurProcessor::processBlock (juce::AudioBuffer<float>& buffer,
         gfxSceneIdx = sIdx;
         if (sIdx >= 0 && sIdx < kNumScenes)
         {
-            gfxCrush        = scenes[sIdx].crushAll      .load();
-            gfxDrive        = scenes[sIdx].fxOnDryDrive  .load();
-            gfxTone         = scenes[sIdx].fxOnDryTone   .load();
-            gfxRingMod      = scenes[sIdx].fxOnDryRingMod.load();
-            gfxFold         = scenes[sIdx].fxOnDryFold   .load();
-            gfxRingModQuant = scenes[sIdx].ringModQuant  .load();
+            gfx.crush     = scenes[sIdx].crushAll      .load();
+            gfx.drive     = scenes[sIdx].fxOnDryDrive  .load();
+            gfx.tone      = scenes[sIdx].fxOnDryTone   .load();
+            gfx.ringMod   = scenes[sIdx].fxOnDryRingMod.load();
+            gfx.fold      = scenes[sIdx].fxOnDryFold   .load();
+            gfx.ringQuant = scenes[sIdx].ringModQuant  .load();
         }
         else
         {
-            gfxCrush        = crushAllAudio .load();
-            gfxDrive        = globalDrive    .load();
-            gfxTone         = globalTone     .load();
-            gfxRingMod      = globalRingMod  .load();
-            gfxFold         = globalFold     .load();
-            gfxRingModQuant = ringModQuantise.load();
+            gfx.crush     = crushAllAudio .load();
+            gfx.drive     = globalDrive    .load();
+            gfx.tone      = globalTone     .load();
+            gfx.ringMod   = globalRingMod  .load();
+            gfx.fold      = globalFold     .load();
+            gfx.ringQuant = ringModQuantise.load();
         }
     };
     // Initial resolve: seq off → use selected scene; seq on → start
     // with flags off until the first step boundary tells us which Act.
     if (! seqEnabled)
         resolveGfxFlags (selectedScene.load());
-    bool anyGlobalFx = gfxCrush || gfxDrive || gfxTone || gfxRingMod || gfxFold;
+    bool anyGlobalFx = gfx.any();
 
     // --- sample loop ----------------------------------------------------
     for (int i = 0; i < numSamples; ++i)
     {
+        while (midiIt != midiEnd && (*midiIt).samplePosition <= i)
+        {
+            if ((*midiIt).numBytes <= 3)
+                handleMidi ((*midiIt).getMessage());
+            ++midiIt;
+        }
+        if (! seqEnabled)
+            resolveGfxFlags (selectedScene.load());
+        anyGlobalFx = gfx.any();
+
+        // A broken plugin earlier in the chain must not poison our buffers.
+        for (int ch = 0; ch < numChannels; ++ch)
+            if (! std::isfinite (io[ch][i])) io[ch][i] = 0.0f;
+
         // v0.30 — save clean input before any processing. Used by the
         // global-FX crossfade at the end so MIX 0% always = untouched source.
         const float cleanL = io[0][i];
@@ -4574,6 +6479,7 @@ void LoopSaboteurProcessor::processBlock (juce::AudioBuffer<float>& buffer,
         //    whether to capture the incoming audio into the ring.
         int       wrappedStep        = -1;
         int       activeSceneForFire = -1;
+        bool      punchIn            = false;   // a held MIDI key plays its Act over the pattern
         long long curSeqStepAbs      = -1;  // monotonic — ratio counter cache key
         double    samplePpq          = 0.0;
         if (isPlaying)
@@ -4651,6 +6557,11 @@ void LoopSaboteurProcessor::processBlock (juce::AudioBuffer<float>& buffer,
 
                 wrappedStep = juce::jlimit (0, seqLen - 1, mapped);
                 activeSceneForFire = steps[wrappedStep].load();
+                if (midiHeldAct >= 0)
+                {
+                    punchIn = true;
+                    activeSceneForFire = midiHeldAct;
+                }
                 currentPlayingStep.store (wrappedStep);
 
                 // v0.9.1 — resolve FX-on-dry from the active step's Act.
@@ -4661,10 +6572,10 @@ void LoopSaboteurProcessor::processBlock (juce::AudioBuffer<float>& buffer,
                 }
                 else
                 {
-                    gfxCrush = gfxDrive = gfxTone = gfxRingMod = gfxFold = gfxRingModQuant = false;
+                    gfx = {};
                     gfxSceneIdx = -1;
                 }
-                anyGlobalFx = gfxCrush || gfxDrive || gfxTone || gfxRingMod || gfxFold;
+                anyGlobalFx = gfx.any();
 
                 // v0.14 — muted-step cut on step entry. Kill the voice
                 // the moment we land on a new muted step, regardless of
@@ -4702,8 +6613,8 @@ void LoopSaboteurProcessor::processBlock (juce::AudioBuffer<float>& buffer,
 
                     lastWrappedStep = wrappedStep;
 
-                    const bool stepMuted  = stepMute[wrappedStep].load();
-                    const bool hasScene   = steps[wrappedStep].load() >= 0;
+                    const bool stepMuted  = ! punchIn && stepMute[wrappedStep].load();
+                    const bool hasScene   = activeSceneForFire >= 0;
                     const bool hasLocks   = stepHasAnyLock (wrappedStep);
                     const bool hasRatchet = stepRatchet[wrappedStep].load() > 1;
                     const bool hasFreeze  = stepFreezeHold[wrappedStep].load();
@@ -4715,12 +6626,7 @@ void LoopSaboteurProcessor::processBlock (juce::AudioBuffer<float>& buffer,
                     {
                         // v0.44 — muted steps are hard kills: silence
                         // the voice AND cancel any in-flight ratchet.
-                        if (voice.active)
-                        {
-                            voice.samplesRemaining = juce::jmin (voice.samplesRemaining,
-                                                                 PlaybackVoice::kAntiClickSamples);
-                            voice.fadingIn = false;
-                        }
+                        releaseVoice();
                         pendingRatchet.remaining = 0;
                     }
                     else if (stepBlank)
@@ -4728,260 +6634,28 @@ void LoopSaboteurProcessor::processBlock (juce::AudioBuffer<float>& buffer,
                         // v0.44 — blank steps kill the voice but let
                         // any in-flight ratchet from the previous step
                         // play out its remaining sub-fires.
-                        if (voice.active && pendingRatchet.remaining <= 0)
-                        {
-                            voice.samplesRemaining = juce::jmin (voice.samplesRemaining,
-                                                                 PlaybackVoice::kAntiClickSamples);
-                            voice.fadingIn = false;
-                        }
+                        if (pendingRatchet.remaining <= 0)
+                            releaseVoice();
                     }
                 }
             }
         }
 
-        // v0.30 — LFO modulation engine. Advance phase using PPQ and
-        // compute per-sample offsets for targeted parameters.
-        // Only apply LFOs from the currently-playing Act.
+        const bool bypassed  = masterBypass.load (std::memory_order_relaxed);
+        const bool bypassOff = bypassed && bypassGain <= 0.0f;   // fully bypassed
+
+        // MODs run at control rate: every kLfoTickSamples, plus right away when
+        // the playing Act changes so its first slice sees its own MODs.
+        if (! bypassOff)
         {
-            // Clear the offset array each sample.
-            std::fill (std::begin (lfoModOffset), std::end (lfoModOffset), 0.0f);
-
-            // Determine the active Act: either the playing Act from the sequencer,
-            // or use selectedScene as a fallback (when freehand mode is active).
-            int activeActForLfo = activeSceneForFire;
-            if (activeActForLfo < 0)
-                activeActForLfo = selectedScene.load();
-            if (activeActForLfo < 0 || activeActForLfo >= kNumScenes)
-                activeActForLfo = 0;
-
-            // v0.34 — sample period in ms, used by envelope progression.
-            const double msPerSample = 1000.0 / sampleRate;
-
-            // v0.35 — Advance phases for ALL scenes' LFOs so the MOD-page
-            // scope is always alive, regardless of which Act the sequencer
-            // is currently playing or which Act the user is editing. We
-            // still only apply modulation to audio from the ACTIVE Act —
-            // non-active Acts advance their state but don't touch
-            // lfoModOffset. This makes LFOs behave as first-class modulators
-            // that are "always running" whenever the plugin is live.
-            for (int si = 0; si < kNumScenes; ++si)
+            int modAct = (activeSceneForFire >= 0) ? activeSceneForFire : selectedScene.load();
+            if (modAct < 0 || modAct >= kNumScenes) modAct = 0;
+            ++lfoSamplesPending;
+            if (lfoSamplesPending >= kLfoTickSamples || modAct != lfoLastAct)
             {
-                const bool applyToAudio = (si == activeActForLfo);
-
-                for (int li = 0; li < kNumLfosPerAct; ++li)
-                {
-                    auto& lfo = lfos[si][li];
-                    const int   target = lfo.targetSlot.load();
-                    const float depth  = lfo.depth.load();
-                    const int   shape  = lfo.shape.load();
-                    const bool  isEnv  = (shape == kLfoEnvAHD);
-                    const bool  isFollow = (shape == kLfoEnvFollow);
-
-                    // v0.38 — cross-mod input: any other LFO in this Act
-                    // whose crossTargetLfo points at ME contributes to my
-                    // effective depth. We read their lastOutput — which is
-                    // one sample stale — which breaks feedback loops and
-                    // removes any ordering dependency between the 4 LFOs.
-                    // At LFO rates a 1-sample delay is musically imperceptible.
-                    float depthMod = 0.0f;
-                    for (int other = 0; other < kNumLfosPerAct; ++other)
-                    {
-                        if (other == li) continue;  // no self-mod
-                        const auto& oLfo = lfos[si][other];
-                        if (oLfo.crossTargetLfo.load() == li)
-                            depthMod += oLfo.lastOutput * oLfo.crossDepth.load();
-                    }
-                    // (1 + depthMod) is the scaling factor. depthMod of 0
-                    // means no change; 1 means "double my depth"; -1 means
-                    // "invert it". Clamped so runaway accumulation can't
-                    // push effective depth outside a sensible range.
-                    const float effDepth = juce::jlimit (-1.0f, 1.0f,
-                                                         depth * (1.0f + depthMod));
-
-                    // Phase/stage still advances even with zero depth or no
-                    // target, so the scope preview keeps scrolling while the
-                    // user dials in settings.
-                    float val = 0.0f;
-
-                    if (isEnv)
-                    {
-                        // v0.34 — AHD envelope. Retriggered by fireLfoTriggers
-                        // via envPending flag. Monopolar output 0..+1; the
-                        // multiply by (possibly negative) depth gives inversion.
-                        if (lfo.envPending)
-                        {
-                            lfo.envStage   = 1;      // -> attack
-                            lfo.envPos     = 0.0;
-                            lfo.envPending = false;
-                        }
-
-                        if (lfo.envStage > 0)
-                        {
-                            const double aMs = (double) juce::jmax (0.1f, lfo.attackMs.load());
-                            const double hMs = (double) juce::jmax (0.0f, lfo.holdMs.load());
-                            const double dMs = (double) juce::jmax (0.1f, lfo.decayMs.load());
-
-                            switch (lfo.envStage)
-                            {
-                                case 1: // attack
-                                    lfo.envValue = (float) juce::jlimit (0.0, 1.0, lfo.envPos / aMs);
-                                    lfo.envPos += msPerSample;
-                                    if (lfo.envPos >= aMs)
-                                    {
-                                        lfo.envStage = (hMs > 0.0) ? 2 : 3;
-                                        lfo.envPos   = 0.0;
-                                        lfo.envValue = 1.0f;
-                                    }
-                                    break;
-                                case 2: // hold
-                                    lfo.envValue = 1.0f;
-                                    lfo.envPos += msPerSample;
-                                    if (lfo.envPos >= hMs)
-                                    {
-                                        lfo.envStage = 3;
-                                        lfo.envPos   = 0.0;
-                                    }
-                                    break;
-                                case 3: // decay
-                                    lfo.envValue = (float) juce::jlimit (0.0, 1.0, 1.0 - (lfo.envPos / dMs));
-                                    lfo.envPos += msPerSample;
-                                    if (lfo.envPos >= dMs)
-                                    {
-                                        lfo.envStage = 0;
-                                        lfo.envPos   = 0.0;
-                                        lfo.envValue = 0.0f;
-                                    }
-                                    break;
-                                default: break;
-                            }
-                        }
-
-                        val = lfo.envValue;  // monopolar 0..+1
-                    }
-                    else if (isFollow)
-                    {
-                        // v0.5.0 — Envelope follower: tracks input amplitude.
-                        // Rate knob repurposes as smoothing time. Higher rate
-                        // index = faster response. Uses a simple one-pole
-                        // filter with asymmetric attack/release.
-                        const int rateIdx = lfo.rateIdx.load();
-                        // Map rate index to smoothing time: lower index = more
-                        // smoothing. rateIdx 0 = ~200ms, rateIdx max = ~2ms.
-                        const float smoothMs = juce::jlimit (1.0f, 200.0f,
-                            200.0f / juce::jmax (1.0f, (float) rateIdx));
-                        const float attackCoeff = std::exp (-1.0f / (float) (sampleRate * smoothMs * 0.001f * 0.3f));
-                        const float releaseCoeff = std::exp (-1.0f / (float) (sampleRate * smoothMs * 0.001f));
-
-                        // v0.6.0 — input gain / sensitivity boost.
-                        const float inputLvl = juce::jlimit (0.0f, 1.0f,
-                            envFollowInputLevel * lfo.envFollowGain.load());
-                        // Asymmetric follower: fast attack, slower release.
-                        if (inputLvl > lfo.envFollowValue)
-                            lfo.envFollowValue = attackCoeff * lfo.envFollowValue
-                                               + (1.0f - attackCoeff) * inputLvl;
-                        else
-                            lfo.envFollowValue = releaseCoeff * lfo.envFollowValue
-                                               + (1.0f - releaseCoeff) * inputLvl;
-
-                        val = juce::jlimit (0.0f, 1.0f, lfo.envFollowValue);
-                    }
-                    else
-                    {
-                        // LFO (continuous waveform) path — rate==Off means
-                        // we still show a flat line but don't advance phase.
-                        const int rateIdx = lfo.rateIdx.load();
-                        if (rateIdx > 0)
-                        {
-                            const bool synced = lfo.sync.load();
-                            if (synced)
-                            {
-                                // v0.37 — SYNC: the rate knob means bar
-                                // divisions. Phase derives from host PPQ so
-                                // all LFOs at a given rate stay in lockstep
-                                // with musical time. Retriggers on loop
-                                // wrap — that's the correct behaviour for
-                                // tempo-synced modulation.
-                                const double lfoQ = lfoDivisionIndexToQuarters (rateIdx);
-                                if (lfoQ > 0.0001)
-                                {
-                                    if (isPlaying)
-                                    {
-                                        lfo.phase = std::fmod (samplePpq / lfoQ, 1.0);
-                                        if (lfo.phase < 0.0) lfo.phase += 1.0;
-                                    }
-                                    else
-                                    {
-                                        // Host stopped: keep the LFO turning
-                                        // at the musical rate so UI scope
-                                        // doesn't freeze. Uses BPM fallback.
-                                        const double bpm = (lastKnownBpm.load() > 1.0) ? lastKnownBpm.load() : 120.0;
-                                        const double secPerCycle = (lfoQ * 60.0) / bpm;
-                                        if (secPerCycle > 1.0e-6)
-                                            lfo.phase += (1.0 / sampleRate) / secPerCycle;
-                                        if (lfo.phase >= 1.0) lfo.phase -= std::floor (lfo.phase);
-                                    }
-                                }
-                            }
-                            else
-                            {
-                                // v0.37 — FREE: the rate knob means Hz.
-                                // Pure sample-clock accumulation, no PPQ,
-                                // no BPM, no transport coupling. Survives
-                                // loop wraps, stops, starts, tempo changes
-                                // without a retrigger. This is the actual
-                                // "free" in free-run.
-                                const double hz = lfoHzIndexToHz (rateIdx);
-                                if (hz > 1.0e-6 && sampleRate > 1.0)
-                                    lfo.phase += hz / sampleRate;
-                                if (lfo.phase >= 1.0) lfo.phase -= std::floor (lfo.phase);
-                            }
-
-                            const double ph = lfo.phase;
-                            switch (shape)
-                            {
-                                default:
-                                case kLfoSine:
-                                    val = (float) std::sin (ph * juce::MathConstants<double>::twoPi);
-                                    break;
-                                case kLfoTriangle:
-                                    val = (float) (ph < 0.5 ? (4.0 * ph - 1.0) : (3.0 - 4.0 * ph));
-                                    break;
-                                case kLfoSaw:
-                                    val = (float) (1.0 - 2.0 * ph);
-                                    break;
-                                case kLfoSquare:
-                                    val = ph < 0.5f ? 1.0f : -1.0f;
-                                    break;
-                                case kLfoSandH:
-                                {
-                                    // v0.9.1 — detect cycle wrap by comparing
-                                    // current phase to previous. Latch a fresh
-                                    // random value each time the phase resets.
-                                    if (ph < lfo.sAndHPrev)
-                                        lfo.sAndHValue = rng.nextFloat() * 2.0f - 1.0f;
-                                    lfo.sAndHPrev = ph;
-                                    val = lfo.sAndHValue;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-
-                    // v0.38 — stored/applied with cross-mod-adjusted depth
-                    // so other LFOs that target me via crossTargetLfo can
-                    // actually move the needle. lastOutput feeds the next
-                    // sample's cross-mod inputs on other LFOs.
-                    lfo.lastOutput = val * effDepth;
-
-                    // Only the active Act's LFOs actually modulate audio;
-                    // everyone else just keeps their phase ticking.
-                    if (applyToAudio
-                        && target >= 0 && target < kNumLockableParams
-                        && std::abs (effDepth) >= 0.0001f)
-                    {
-                        lfoModOffset[target] += val * effDepth;
-                    }
-                }
+                tickLfos (lfoSamplesPending, samplePpq, isPlaying, modAct);
+                lfoSamplesPending = 0;
+                lfoLastAct = modAct;
             }
         }
 
@@ -4995,6 +6669,7 @@ void LoopSaboteurProcessor::processBlock (juce::AudioBuffer<float>& buffer,
         const bool momFrozen  = momentaryFreeze.load();
         const bool stepFrozen = (wrappedStep >= 0) && stepFreezeHold[wrappedStep].load();
         const bool frozen     = knobFrozen || momFrozen || stepFrozen;
+        frozenNow = frozen;
 
         // 3. Capture live input into the circular buffer, unless some
         //    freeze mechanism is engaged — in which case the buffer
@@ -5003,6 +6678,7 @@ void LoopSaboteurProcessor::processBlock (juce::AudioBuffer<float>& buffer,
         {
             for (int ch = 0; ch < numChannels; ++ch)
                 cb[ch][writePos] = io[ch][i];
+            onsets.push (cleanL, cleanR);
         }
 
         // 4. Input peak ring for the waveform strip. We accumulate the
@@ -5025,16 +6701,25 @@ void LoopSaboteurProcessor::processBlock (juce::AudioBuffer<float>& buffer,
             }
         }
 
-        // v0.24 — master bypass. Buffer is still recording (so you can
-        // un-bypass and immediately chop), but no voices fire and no
-        // effects process. The write pointer still advances below.
-        if (masterBypass.load (std::memory_order_relaxed))
+        // Bypass. The buffer keeps recording and the clock keeps running, so
+        // switching back in lands on the grid with fresh material. Crossfades
+        // over 10 ms and costs next to nothing once fully off.
+        if (bypassOff)
         {
-            if (++writePos >= circularBufferSize)
+            if (! bypassCleared)
+            {
+                resetDspState();
+                pendingRatchet = {};
+                muteGateGain  = 1.0f;
+                bypassCleared = true;
+            }
+            lastPpq = isPlaying ? samplePpq : -1.0;
+            if (! frozen && ++writePos >= circularBufferSize)
                 writePos = 0;
-            samplePpq += quartersPerSample;
             continue;
         }
+        bypassCleared = false;
+        bypassGain = juce::jlimit (0.0f, 1.0f, bypassGain + (bypassed ? -bypassStep : bypassStep));
 
         // 5. Grid-boundary detection. We advance a floating-point PPQ
         //    counter and watch for it to cross an integer multiple of
@@ -5046,7 +6731,8 @@ void LoopSaboteurProcessor::processBlock (juce::AudioBuffer<float>& buffer,
             // knob; sequencer uses the active Act's stored Division
             // (or falls back to the knob if the step is empty — it
             // won't fire anyway, but we still need a finite value).
-            double fireQ = divisionQ;
+            double fireQ = actSyncPending.load()
+                ? divisionIndexToQuarters (scenes[selectedScene.load()].divisionIdx.load()) : divisionQ;
             if (seqEnabled && activeSceneForFire >= 0)
                 fireQ = divisionIndexToQuarters (scenes[activeSceneForFire].divisionIdx.load());
 
@@ -5111,7 +6797,7 @@ void LoopSaboteurProcessor::processBlock (juce::AudioBuffer<float>& buffer,
                 // sample. Same firing-decision tree as before, just
                 // driven by fireQ instead of stepQ.
 
-                if (seqEnabled)
+                if (seqEnabled && ! punchIn)
                 {
                     // v0.9 — a step fires if EITHER:
                     //   * it has an Act stamped on it (activeSceneForFire >= 0), OR
@@ -5186,7 +6872,7 @@ void LoopSaboteurProcessor::processBlock (juce::AudioBuffer<float>& buffer,
                             && stepRatchet[wrappedStep].load() > 1;
                         ShapingParams params = (activeSceneForFire >= 0)
                             ? paramsFromScene (activeSceneForFire)
-                            : paramsFromKnobs();
+                            : paramsForSelected();
                         if (scenelessRatchet)
                         {
                             // v0.9.1 — ratchet on a blank step = pure
@@ -5323,7 +7009,7 @@ void LoopSaboteurProcessor::processBlock (juce::AudioBuffer<float>& buffer,
                             float rollChance = (activeSceneForFire >= 0)
                                 ? scenes[activeSceneForFire].chance.load()
                                 : chance;  // knob chance for lock-only steps
-                            const int chanceSlot = lockableIndexForId (kParamChance);
+                            constexpr int chanceSlot = kChanceSlot;
                             if (chanceSlot >= 0)
                             {
                                 const float lock = stepParamLock[wrappedStep * kNumLockableParams + chanceSlot].load();
@@ -5382,7 +7068,8 @@ void LoopSaboteurProcessor::processBlock (juce::AudioBuffer<float>& buffer,
                                 pendingRatchet.subDurationQ = pendingRatchet.intervalPpq;
                                 // v0.44 — capture the slice position from the
                                 // first fire so sub-fires retrigger the same chop.
-                                pendingRatchet.sliceStartPos = voice.retrigStartPos;
+                                pendingRatchet.sliceStartPos = engineV2 ? voice.sliceBasePos : voice.retrigStartPos;
+                                pendingRatchet.reversed      = engineV2 ? (voice.reversed ? 1 : 0) : -1;
                                 pendingRatchet.hasSlicePos   = true;
                             }
                             else
@@ -5411,12 +7098,7 @@ void LoopSaboteurProcessor::processBlock (juce::AudioBuffer<float>& buffer,
                     const bool muteApplies = stepMuted && (! hasRatioForMute || shouldFire);
                     if (muteApplies)
                     {
-                        if (voice.active)
-                        {
-                            voice.samplesRemaining = juce::jmin (voice.samplesRemaining,
-                                                                 PlaybackVoice::kAntiClickSamples);
-                            voice.fadingIn = false;
-                        }
+                        releaseVoice();
                         pendingRatchet.remaining = 0;
                     }
                 }
@@ -5431,13 +7113,19 @@ void LoopSaboteurProcessor::processBlock (juce::AudioBuffer<float>& buffer,
                     // simply never retrigger in freehand.
                     fireLfoTriggers (lfoActForTrigger(), kEventAllStep);
                     {
-                        const float freehandChance = pChance ? pChance->load() : 1.0f;
+                        const float freehandChance = punchIn ? scenes[activeSceneForFire].chance.load()
+                            : actSyncPending.load()  ? scenes[selectedScene.load()].chance.load()
+                                                     : pChance->load();
                         if (rng.nextFloat() < freehandChance)
                         {
                             // v0.41 — freehand fires inherit the currently-
                             // selected Act's engine character (paramsFromKnobs
                             // already reads it; pass the index for consistency).
-                            fireVoice (paramsFromKnobs(), samplesPerQuarter, selectedScene.load());
+                            if (punchIn)
+                                fireVoice (paramsFromScene (activeSceneForFire), samplesPerQuarter, activeSceneForFire);
+                            else
+                                fireVoice (paramsForSelected(), samplesPerQuarter, selectedScene.load());
+                            pendingRatchet.remaining = 0;
                             fireLfoTriggers (lfoActForTrigger(), kEventSlice);
                         }
                     }
@@ -5451,7 +7139,8 @@ void LoopSaboteurProcessor::processBlock (juce::AudioBuffer<float>& buffer,
                    && samplePpq >= pendingRatchet.nextFirePpq)
             {
                 fireVoice (pendingRatchet.params, pendingRatchet.samplesPerQ, pendingRatchet.sceneIdx, pendingRatchet.subDurationQ,
-                          pendingRatchet.hasSlicePos ? pendingRatchet.sliceStartPos : -1.0);
+                          pendingRatchet.hasSlicePos ? pendingRatchet.sliceStartPos : -1.0,
+                          pendingRatchet.reversed);
                 // v0.34 — each ratchet sub-hit is a "Slice" for env
                 // retrigger purposes, but does NOT count as an active
                 // step (that already fired for the parent step above).
@@ -5479,1109 +7168,25 @@ void LoopSaboteurProcessor::processBlock (juce::AudioBuffer<float>& buffer,
         // 3. Produce the voice's sample (or silence if idle).
         float sliceL = 0.0f, sliceR = 0.0f;
         const bool voiceActive = voice.active;
-        // v0.5.0 — freq split state (declared here so recombine can see them).
-        float freqSplitDryL = 0.0f, freqSplitDryR = 0.0f;
-        int   splitMode = 0;
-
         if (voiceActive)
         {
-            // v0.25 — STRETCH: granular time-stretch with three
-            // overlapping Hann-windowed grains spaced 120° apart.
-            // Three grains sum to near-constant energy, eliminating
-            // the amplitude ripple that two grains produce at high
-            // stretch values. Pitch is preserved; only playback
-            // duration changes. When stretch = 0 the branch is
-            // skipped and we do a plain single-sample read.
-            if (voice.voiceStretch > 0.0001f)
+            renderVoice (voice, engineV2 ? voice.gfx : gfx, numChannels, frozen, sliceL, sliceR);
+            if (engineV2)
             {
-                // v0.5.0 — 4-grain granular stretch with interpolated reads.
-                // 4 Hann-windowed grains at 90° phase offsets sum to constant
-                // energy (2.0), giving smoother overlap than the old 3-grain
-                // approach. Grain length ~120ms reduces audible granularity.
-                constexpr int nGrains = PlaybackVoice::kNumStretchGrains;  // 4
-                const int gl = voice.stretchGrainLen;
-                const int quarterGl = gl / nGrains;
-                const double normalRate = voice.rate;
-                const int iMode = voice.voiceInterpMode;
-
-                // Source cursor advances slower → time stretches.
-                // At 100% stretch, source plays at 25% speed → 4x stretch.
-                // v0.5.0 — mode-aware DSP branching based on stretchMode
-                double stretchFactor;
-                switch (voice.voiceStretchMode)
-                {
-                    default:
-                    case 0:  // Standard — original
-                        stretchFactor = 1.0 - (double) voice.voiceStretch * 0.75;
-                        break;
-                    case 1:  // Paulstretch — massive overlap, frozen texture
-                        stretchFactor = 1.0 - (double) voice.voiceStretch * 0.95;  // source barely moves
-                        break;
-                    case 2:  // Spectral — freeze grain positions when stretch > 0.5
-                        if (voice.voiceStretch > 0.5f)
-                        {
-                            stretchFactor = 0.0;  // source stops completely
-                        }
-                        else
-                        {
-                            stretchFactor = 1.0 - (double) voice.voiceStretch * 1.5;
-                        }
-                        break;
-                    case 3:  // Formant — shorter grains for vocal clarity
-                        stretchFactor = 1.0 - (double) voice.voiceStretch * 0.75;
-                        // Note: grain length adjustment happens at fire time
-                        break;
-                }
-                voice.stretchSourcePos += normalRate * stretchFactor;
-                if (voice.stretchSourcePos >= (double) circularBufferSize)
-                    voice.stretchSourcePos -= (double) circularBufferSize;
-                if (voice.stretchSourcePos < 0.0)
-                    voice.stretchSourcePos += (double) circularBufferSize;
-
-                // Advance all grain read heads at normal speed
-                for (int g = 0; g < nGrains; ++g)
-                {
-                    voice.stretchGrainPos[g] += normalRate;
-                    if (voice.stretchGrainPos[g] >= (double) circularBufferSize)
-                        voice.stretchGrainPos[g] -= (double) circularBufferSize;
-                    if (voice.stretchGrainPos[g] < 0.0)
-                        voice.stretchGrainPos[g] += (double) circularBufferSize;
-                }
-
-                // Advance grain counter; reset each grain at its 1/N interval
-                voice.stretchGrainCount++;
-                for (int g = 0; g < nGrains; ++g)
-                {
-                    const int resetPoint = (g == 0) ? 0 : quarterGl * g;
-                    if ((g == 0 && voice.stretchGrainCount >= gl)
-                        || (g != 0 && voice.stretchGrainCount == resetPoint))
-                    {
-                        if (g == 0) voice.stretchGrainCount -= gl;
-                        voice.stretchGrainPos[g] = voice.stretchSourcePos;
-                    }
-                }
-
-                // Sum grains with Hann windows at 90° offsets + interpolated reads
-                const float twoPiF = juce::MathConstants<float>::twoPi;
-                sliceL = 0.0f;
-                sliceR = 0.0f;
-                for (int g = 0; g < nGrains; ++g)
-                {
-                    const float phase = (float) ((voice.stretchGrainCount + quarterGl * g) % gl) / (float) gl;
-                    const float win = 0.5f * (1.0f - std::cos (phase * twoPiF));
-                    const float sL = readBufferInterp (0, voice.stretchGrainPos[g], iMode);
-                    sliceL += sL * win;
-                    if (numChannels > 1)
-                        sliceR += readBufferInterp (1, voice.stretchGrainPos[g], iMode) * win;
-                }
-                // 4 Hann windows at 90° sum to 2.0; normalise to unity.
-                sliceL *= 0.5f;
-                sliceR = (numChannels > 1) ? (sliceR * 0.5f) : sliceL;
-            }
-            else
-            {
-                // v0.30 — interpolated read eliminates ZOH noise at
-                // non-unity pitch rates. Negligible CPU overhead.
-                // v0.41 — voice carries its source Act's interp mode so
-                // a slice keeps its character through Act changes.
-                sliceL = readBufferInterp (0, voice.readPos, voice.voiceInterpMode);
-                sliceR = (numChannels > 1) ? readBufferInterp (1, voice.readPos, voice.voiceInterpMode) : sliceL;
-            }
-
-            // v0.43 — judder crossfade: equal-power blend old grain tail
-            // into new grain start to eliminate clicks at retrigger
-            // boundaries. Cosine curve avoids the -6 dB mid-dip that
-            // a linear crossfade produces on uncorrelated signals
-            // (reversed grains, different pitch, etc.).
-            // The old grain uses its pre-decay gain level so the
-            // crossfade doesn't introduce a sudden level jump.
-            if (voice.judderXfadeRemaining > 0)
-            {
-                const float phase = (float) voice.judderXfadeRemaining
-                                  / (float) PlaybackVoice::kJudderXfadeSamples;
-                // phase goes from 1→0. Equal-power: cos/sin pair.
-                const float xfOld = std::cos ((1.0f - phase)
-                                    * juce::MathConstants<float>::halfPi);
-                const float xfNew = std::sin ((1.0f - phase)
-                                    * juce::MathConstants<float>::halfPi);
-                float oldL = readBufferInterp (0, voice.judderOldReadPos, voice.voiceInterpMode);
-                float oldR = (numChannels > 1)
-                    ? readBufferInterp (1, voice.judderOldReadPos, voice.voiceInterpMode) : oldL;
-                // Compensate for the gain difference: old grain was at
-                // judderOldGain, new grain is at currentGain. Scale old
-                // samples so the blend doesn't jump in level.
-                if (voice.currentGain > 0.0001f)
-                {
-                    const float gainComp = voice.judderOldGain / voice.currentGain;
-                    oldL *= gainComp;
-                    oldR *= gainComp;
-                }
-                sliceL = sliceL * xfNew + oldL * xfOld;
-                sliceR = sliceR * xfNew + oldR * xfOld;
-                voice.judderOldReadPos += voice.judderOldRate;
-                if (voice.judderOldReadPos >= (double) circularBufferSize)
-                    voice.judderOldReadPos -= (double) circularBufferSize;
-                if (voice.judderOldReadPos < 0.0)
-                    voice.judderOldReadPos += (double) circularBufferSize;
-                voice.judderXfadeRemaining--;
-            }
-
-            // --- v0.6.0 Frequency split (per-Act) ----------------------------
-            // When Low Only or High Only is active, a cascaded two-pole
-            // (12 dB/oct) crossover splits the signal BEFORE any FX so
-            // that crunch, drive, fold, tape, shimmer, stutter, chaos —
-            // everything — only processes the chosen band. The excluded
-            // band is stashed in freqSplitDryL/R and recombined after
-            // all FX, keeping it pristine. This lets you keep kicks
-            // clean while mangling everything above the crossover, etc.
-            splitMode = voice.voiceFreqSplitMode;
-            if (splitMode != 0)
-            {
-                const float xHz  = voice.voiceFreqSplitHz;
-                const float xCoeff = 1.0f - std::exp (-juce::MathConstants<float>::twoPi
-                                                       * xHz / (float) sampleRate);
-                // First LP stage
-                voice.xoverLpL += xCoeff * (sliceL - voice.xoverLpL);
-                voice.xoverLpR += xCoeff * (sliceR - voice.xoverLpR);
-                // Second LP stage (cascaded → 12 dB/oct)
-                voice.xoverHpL += xCoeff * (voice.xoverLpL - voice.xoverHpL);
-                voice.xoverHpR += xCoeff * (voice.xoverLpR - voice.xoverHpR);
-
-                if (splitMode == 1) // Low Only — process lows, keep highs clean
-                {
-                    freqSplitDryL = sliceL - voice.xoverHpL;
-                    freqSplitDryR = sliceR - voice.xoverHpR;
-                    sliceL = voice.xoverHpL;
-                    sliceR = voice.xoverHpR;
-                }
-                else // High Only — process highs, keep lows clean
-                {
-                    freqSplitDryL = voice.xoverHpL;
-                    freqSplitDryR = voice.xoverHpR;
-                    sliceL = sliceL - voice.xoverHpL;
-                    sliceR = sliceR - voice.xoverHpR;
-                }
-            }
-
-            // v0.22 — skip per-voice crush when "All audio" mode is on
-            // (the master output path handles it instead).
-            // v0.41 — also use voice's baked AA/Mu flags so per-Act crush
-            // character holds steady for the slice's full lifetime.
-            if (! gfxCrush)
-                applyCrunch (sliceL, sliceR, voice.voiceCrunch, voice.voiceCrushRate, voice.crushState,
-                             voice.voiceCrushAA, voice.voiceCrushMu);
-
-            // --- FX row --------------------------------------------------
-            // DRIVE: multi-mode saturation. At 0 we return the signal untouched.
-            // v0.30 — skip per-voice when global toggle is on.
-            // v0.5.0 — mode-aware branching based on voiceDriveType.
-            if (voice.voiceDrive > 0.0001f && ! gfxDrive)
-            {
-                const float d = voice.voiceDrive;
-                const float g = 1.0f + d * 5.0f;
-                const float wet = d;
-                float satL, satR;
-
-                switch (voice.voiceDriveType)
-                {
-                    default:
-                    case 0:  // Tape — symmetric soft-clip (tanh)
-                        satL = std::tanh (sliceL * g);
-                        satR = std::tanh (sliceR * g);
-                        break;
-                    case 1:  // Tube — asymmetric even harmonics (shifted tanh)
-                    {
-                        const float bias = 0.2f * d;
-                        satL = std::tanh ((sliceL + bias) * g) - std::tanh (bias * g);
-                        satR = std::tanh ((sliceR + bias) * g) - std::tanh (bias * g);
-                        break;
-                    }
-                    case 2:  // Diode — hard clip, odd harmonics
-                        satL = juce::jlimit (-1.0f, 1.0f, sliceL * g);
-                        satR = juce::jlimit (-1.0f, 1.0f, sliceR * g);
-                        break;
-                    case 3:  // Fuzz — extreme asymmetric (positive crushed, negative clipped)
-                    {
-                        const float fuzzL = sliceL * g;
-                        const float fuzzR = sliceR * g;
-                        satL = fuzzL > 0.0f ? std::tanh (fuzzL * 3.0f) : juce::jlimit (-1.0f, 0.0f, fuzzL);
-                        satR = fuzzR > 0.0f ? std::tanh (fuzzR * 3.0f) : juce::jlimit (-1.0f, 0.0f, fuzzR);
-                        break;
-                    }
-                }
-                sliceL = (1.0f - wet) * sliceL + wet * satL;
-                sliceR = (1.0f - wet) * sliceR + wet * satR;
-            }
-
-            // TONE + RES filter (v0.24 / v0.5.0 multi-mode).
-            //
-            // v0.5.0 — four selectable modes per-Act:
-            //   Tilt (legacy):  0.5=bypass, <0.5=LP dark, >0.5=HF bright
-            //   LP:  Tone 0→1 maps cutoff 20 Hz→20 kHz, Res = resonance
-            //   HP:  same range, high-pass output
-            //   BP:  same range, bandpass output
-            //
-            // All modes use the same Chamberlin SVF with soft-clipped
-            // feedback; we just pick which output (low/band/high) to use.
-            //
-            // v0.30 — skip per-voice when global toggle is on.
-            if (! gfxTone)
-            {
-                const int fMode = voice.voiceFilterMode;
-
-                auto softClip = [] (float x) -> float
-                {
-                    const float x2 = x * x;
-                    return x * (27.0f + x2) / (27.0f + 9.0f * x2);
-                };
-
-                if (fMode == loopsab::kFilterTilt)
-                {
-                    // --- legacy Tilt mode (unchanged behaviour) ---
-                    if (voice.voiceTone < 0.499f)
-                    {
-                        const float toneNorm = voice.voiceTone * 2.0f;
-                        const double cutoffHz = juce::jlimit (
-                            30.0, sampleRate * 0.45,
-                            350.0 * std::pow (60.0, (double) toneNorm));
-                        const double fRaw = 2.0 * std::sin (juce::MathConstants<double>::pi
-                                                             * cutoffHz / sampleRate);
-                        const float f = (float) juce::jlimit (0.0, 0.48, fRaw);
-                        const float q = juce::jmax (0.005f, 1.0f - voice.voiceRes);
-
-                        {
-                            const float bp = softClip (voice.svfBandL);
-                            const float high = sliceL - voice.svfLowL - q * bp;
-                            voice.svfBandL += f * high;
-                            voice.svfLowL  += f * softClip (voice.svfBandL);
-                            sliceL = voice.svfLowL;
-                        }
-                        {
-                            const float bp = softClip (voice.svfBandR);
-                            const float high = sliceR - voice.svfLowR - q * bp;
-                            voice.svfBandR += f * high;
-                            voice.svfLowR  += f * softClip (voice.svfBandR);
-                            sliceR = voice.svfLowR;
-                        }
-                    }
-                    else if (voice.voiceTone > 0.501f)
-                    {
-                        const float airAmt = (voice.voiceTone - 0.5f) * 2.0f;
-                        const float hpCoeff = 0.7f;
-                        voice.svfLowL += hpCoeff * (sliceL - voice.svfLowL);
-                        voice.svfLowR += hpCoeff * (sliceR - voice.svfLowR);
-                        const float hfL = sliceL - voice.svfLowL;
-                        const float hfR = sliceR - voice.svfLowR;
-                        sliceL += hfL * airAmt * 3.0f;
-                        sliceR += hfR * airAmt * 3.0f;
-                    }
-                }
-                else
-                {
-                    // --- LP / HP / BP: full-range resonant SVF ---
-                    // Tone 0→1 maps cutoff exponentially 20 Hz → Nyquist*0.45
-                    const double cutoffHz = juce::jlimit (
-                        20.0, sampleRate * 0.45,
-                        20.0 * std::pow (1000.0, (double) voice.voiceTone));
-                    const double fRaw = 2.0 * std::sin (juce::MathConstants<double>::pi
-                                                         * cutoffHz / sampleRate);
-                    const float f = (float) juce::jlimit (0.0, 0.48, fRaw);
-                    // Res 0→1 maps damping 1→0.005 (higher res = sharper peak)
-                    const float q = juce::jmax (0.005f, 1.0f - voice.voiceRes * 0.995f);
-
-                    // Left channel SVF tick
-                    {
-                        const float bp = softClip (voice.svfBandL);
-                        const float high = sliceL - voice.svfLowL - q * bp;
-                        voice.svfBandL += f * high;
-                        voice.svfLowL  += f * softClip (voice.svfBandL);
-                    }
-                    // Right channel SVF tick
-                    {
-                        const float bp = softClip (voice.svfBandR);
-                        const float high = sliceR - voice.svfLowR - q * bp;
-                        voice.svfBandR += f * high;
-                        voice.svfLowR  += f * softClip (voice.svfBandR);
-                    }
-
-                    // Pick the output based on mode
-                    switch (fMode)
-                    {
-                        default:
-                        case loopsab::kFilterLP:
-                            sliceL = voice.svfLowL;
-                            sliceR = voice.svfLowR;
-                            break;
-                        case loopsab::kFilterHP:
-                            sliceL = sliceL - voice.svfLowL - q * softClip (voice.svfBandL);
-                            sliceR = sliceR - voice.svfLowR - q * softClip (voice.svfBandR);
-                            break;
-                        case loopsab::kFilterBP:
-                            sliceL = voice.svfBandL;
-                            sliceR = voice.svfBandR;
-                            break;
-                    }
-                }
-            }
-
-            // FOLD: multi-mode wavefolder. At 0 = untouched; at 1 you get
-            // metallic harmonics as the signal keeps folding back on
-            // itself. Blended with the dry so knob=1 isn't a full wipe.
-            // v0.30 — skip per-voice when global toggle is on.
-            // v0.5.0 — mode-aware branching based on voiceFoldTopology.
-            if (voice.voiceFold > 0.0001f && ! gfxFold)
-            {
-                const float fd = voice.voiceFold;
-                const float drive = 1.0f + fd * 6.0f;
-                float foldedL, foldedR;
-
-                switch (voice.voiceFoldTopology)
-                {
-                    default:
-                    case 0:  // Sine fold — smooth
-                        foldedL = std::sin (sliceL * drive * juce::MathConstants<float>::halfPi);
-                        foldedR = std::sin (sliceR * drive * juce::MathConstants<float>::halfPi);
-                        break;
-                    case 1:  // Triangle fold — sharper, metallic
-                    {
-                        auto triFold = [] (float x) {
-                            // Map to triangle wave: 4 * |((x/4 - floor(x/4 + 0.5))| - 1
-                            const float p = x * 0.25f;
-                            return 4.0f * std::abs (p - std::floor (p + 0.5f)) - 1.0f;
-                        };
-                        foldedL = triFold (sliceL * drive);
-                        foldedR = triFold (sliceR * drive);
-                        break;
-                    }
-                    case 2:  // Asymmetric — different fold on +/- half
-                    {
-                        auto asymFold = [] (float x, float d) {
-                            if (x >= 0.0f)
-                                return std::sin (x * d * juce::MathConstants<float>::halfPi);
-                            else
-                                return -std::sin (-x * d * 0.7f * juce::MathConstants<float>::halfPi);
-                        };
-                        foldedL = asymFold (sliceL, drive);
-                        foldedR = asymFold (sliceR, drive);
-                        break;
-                    }
-                }
-                sliceL = (1.0f - fd) * sliceL + fd * foldedL;
-                sliceR = (1.0f - fd) * sliceR + fd * foldedR;
-            }
-
-            // RING MOD: multiply the signal by a sine oscillator for
-            // metallic, inharmonic textures. The knob controls both
-            // depth and frequency — low values give a subtle tremolo,
-            // higher values push into atonal bell/metal territory.
-            // Frequency range: 20 Hz (knob low) to 2 kHz (knob high).
-            // v0.30 — skip per-voice when global toggle is on.
-            if (voice.voiceRingMod > 0.0001f && ! gfxRingMod)
-            {
-                const float rm = voice.voiceRingMod;
-                // Exponential frequency mapping: 20 Hz to 2000 Hz
-                double rmFreq = 20.0 * std::pow (100.0, (double) rm);
-
-                // v0.25 — optional quantise to selected scale. Convert
-                // the free Hz to the nearest MIDI note in the scale,
-                // then back to Hz so the ring mod is tonal.
-                // v0.42 — now baked per-voice at fire time.
-                if (voice.voiceRingModQuant)
-                {
-                    const int root     = (int) std::round (pScaleRoot->load());
-                    const int scaleIdx = (int) std::round (pScaleType->load());
-                    const float midiNote = 69.0f + 12.0f * std::log2f ((float) rmFreq / 440.0f);
-                    const float snapped  = snapSemitonesToScale (midiNote, root, scaleIdx);
-                    rmFreq = 440.0 * std::pow (2.0, ((double) snapped - 69.0) / 12.0);
-                }
-
-                voice.ringModPhase += rmFreq * juce::MathConstants<double>::twoPi / sampleRate;
-                if (voice.ringModPhase > juce::MathConstants<double>::twoPi)
-                    voice.ringModPhase -= juce::MathConstants<double>::twoPi;
-                float mod;
-                switch (voice.voiceRingModWave)
-                {
-                    default:
-                    case 0:  // Sine — classic
-                        mod = (float) std::sin (voice.ringModPhase);
-                        break;
-                    case 1:  // Square — octave-down harshness
-                        mod = (voice.ringModPhase < juce::MathConstants<double>::pi) ? 1.0f : -1.0f;
-                        break;
-                    case 2:  // Triangle — mellower
-                    {
-                        const double norm = voice.ringModPhase / juce::MathConstants<double>::twoPi;
-                        mod = (float) (4.0 * std::abs (norm - 0.5) - 1.0);
-                        break;
-                    }
-                    case 3:  // Saw — asymmetric edge
-                    {
-                        const double norm = voice.ringModPhase / juce::MathConstants<double>::twoPi;
-                        mod = (float) (2.0 * norm - 1.0);
-                        break;
-                    }
-                }
-                // Wet/dry blend: full knob = fully ring-modded
-                sliceL = (1.0f - rm) * sliceL + rm * sliceL * mod;
-                sliceR = (1.0f - rm) * sliceR + rm * sliceR * mod;
-            }
-
-            // SHIMMER: aliased-residual bit-crush. We hold every other
-            // sample to introduce a very specific quant error, then
-            // take the difference (hf residual) and sprinkle it back
-            // on top of the clean signal, scaled by the knob. Result
-            // is a glistening HF sparkle that sits above the original
-            // without muting anything the way CRUNCH does.
-            // v0.5.0 — mode-aware DSP branching based on voiceShimmerOctave.
-            if (voice.voiceShimmer > 0.0001f)
-            {
-                int period;
-                switch (voice.voiceShimmerOctave)
-                {
-                    default:
-                    case 0: period = 2; break;   // +1 Oct (every 2nd sample)
-                    case 1: period = 4; break;   // +2 Oct (every 4th sample)
-                    case 2: period = 2; break;   // -1 Oct (hold for 2, see below)
-                    case 3: period = 3; break;   // +5th (every 3rd sample)
-                    case 4: period = 2; break;   // +5th/Oct (dual, handled below)
-                }
-
-                if (voice.voiceShimmerOctave == 2)
-                {
-                    // -1 Oct: hold each sample for 2 ticks (repeat, creating subharmonic)
-                    if ((voice.shimmerCounter % 2) == 0)
-                    {
-                        voice.shimmerHeldL = sliceL;
-                        voice.shimmerHeldR = sliceR;
-                    }
-                    // Use held value directly (replayed = octave-down residual)
-                    const float sh = voice.voiceShimmer;
-                    const float diffL = voice.shimmerHeldL - sliceL;
-                    const float diffR = voice.shimmerHeldR - sliceR;
-                    sliceL += diffL * sh * 2.5f;
-                    sliceR += diffR * sh * 2.5f;
-                }
-                else if (voice.voiceShimmerOctave == 4)
-                {
-                    // +5th/Oct dual: mix of period-3 (fifth) and period-2 (octave) residuals
-                    const float sh = voice.voiceShimmer;
-                    float aliasL = 0.0f, aliasR = 0.0f;
-
-                    if ((voice.shimmerCounter % 2) == 0)
-                    {
-                        voice.shimmerHeldL = sliceL;
-                        voice.shimmerHeldR = sliceR;
-                    }
-                    aliasL += (sliceL - voice.shimmerHeldL) * 0.5f;
-                    aliasR += (sliceR - voice.shimmerHeldR) * 0.5f;
-
-                    // We need a second held pair for the fifth. Use shimmerHeld2 if it exists,
-                    // or reuse shimmerHeld with a different modulo. Check if voice has a second
-                    // held pair — if not, just alternate the residual extraction.
-                    if ((voice.shimmerCounter % 3) == 0)
-                    {
-                        aliasL += (sliceL - voice.shimmerHeldL) * 0.5f;
-                        aliasR += (sliceR - voice.shimmerHeldR) * 0.5f;
-                    }
-
-                    sliceL += aliasL * sh * 2.5f;
-                    sliceR += aliasR * sh * 2.5f;
-                }
-                else
-                {
-                    // Standard: sample at period, extract aliased residual
-                    if ((voice.shimmerCounter % period) == 0)
-                    {
-                        voice.shimmerHeldL = sliceL;
-                        voice.shimmerHeldR = sliceR;
-                    }
-                    const float sh = voice.voiceShimmer;
-                    const float aliasL = sliceL - voice.shimmerHeldL;
-                    const float aliasR = sliceR - voice.shimmerHeldR;
-                    sliceL += aliasL * sh * 2.5f;
-                    sliceR += aliasR * sh * 2.5f;
-                }
-                voice.shimmerCounter++;
-            }
-
-            // SHAPE — bipolar transient control (v0.5.0, was GATE).
-            //
-            // Negative (Soft): Buchla-style LPG. Attack softening via
-            // exponential decay envelope + cascaded LP filter. Produces
-            // squishy vactrol feel; darker as amplitude decays.
-            //
-            // Positive (Snappy): Transient emphasis via one-shot envelope
-            // that boosts the first few ms of each slice, then decays to
-            // unity. Makes attacks pop and punch through.
-            //
-            // Zero = bypass (no processing).
-            if (voice.voiceGate < -0.0001f)
-            {
-                // --- Soft (LPG) side: same Buchla 292 behaviour as old Gate ---
-                const float depth = -voice.voiceGate;  // 0..1
-
-                const float decayMs = juce::jlimit (8.0f, 300.0f,
-                    300.0f * (1.0f - depth * 0.95f));
-                const float decayCoeff = std::exp (-1.0f / (float) (sampleRate * decayMs * 0.001f));
-
-                voice.gateEnvelope *= decayCoeff;
-                const float env = voice.gateEnvelope;
-
-                const float lpgCoeff = juce::jlimit (0.003f, 1.0f,
-                    env * env * env);
-
-                voice.gateLpgL  += lpgCoeff * (sliceL - voice.gateLpgL);
-                voice.gateLpgR  += lpgCoeff * (sliceR - voice.gateLpgR);
-                voice.gateLpg2L += lpgCoeff * (voice.gateLpgL - voice.gateLpg2L);
-                voice.gateLpg2R += lpgCoeff * (voice.gateLpgR - voice.gateLpg2R);
-
-                const float wet = depth;
-                const float dry = 1.0f - wet;
-                sliceL = dry * sliceL + wet * voice.gateLpg2L * env;
-                sliceR = dry * sliceR + wet * voice.gateLpg2R * env;
-            }
-            else if (voice.voiceGate > 0.0001f)
-            {
-                // --- Snappy (transient emphasis) side ---
-                // One-shot envelope starts at (1 + boost) and decays to 1.0.
-                // The boost magnitude scales with knob position: +1 at 50%,
-                // +3 at 100%. Attack time is very short (~1ms) so we're
-                // essentially boosting the first few samples.
-                const float depth = voice.voiceGate;  // 0..1
-                const float maxBoost = 1.0f + depth * 3.0f;
-
-                // Envelope decays from maxBoost toward 1.0 with a fast
-                // time constant (~3ms at depth=0.5, ~1ms at depth=1).
-                const float decayMs = juce::jlimit (0.5f, 8.0f,
-                    8.0f * (1.0f - depth * 0.9f));
-                const float decayCoeff = std::exp (-1.0f / (float) (sampleRate * decayMs * 0.001f));
-
-                // gateEnvelope starts at 1.0 (reset on each fire/judder).
-                // We use it as the "boost envelope" that fades 1→0.
-                voice.gateEnvelope *= decayCoeff;
-                const float envGain = 1.0f + voice.gateEnvelope * (maxBoost - 1.0f);
-
-                sliceL *= envGain;
-                sliceR *= envGain;
-            }
-
-            // STUTTER: micro-loop buffer repeat. Captures a tiny window
-            // of the processed slice and loops it for a glitch-hop
-            // buffer-freeze effect. Higher knob values = smaller loop
-            // window = faster, buzzier repeats.
-            //
-            // v0.23 — gentler curve so the knob stays musical across
-            // the full range. 0% ~ 90ms, 50% ~ 20ms, 100% ~ 4ms.
-            // A short crossfade at the loop boundary kills the click.
-            if (voice.voiceStutter > 0.0001f)
-            {
-                if (voice.stutterLoopLen == 0)
-                {
-                    // Quadratic curve: most of the travel is in the
-                    // musically useful 10-90ms range.
-                    const float t = voice.voiceStutter;
-                    const float minLen = (float) sampleRate * 0.004f;  // 4ms floor
-                    const float maxLen = (float) juce::jmin (
-                        (int) (sampleRate * 0.093),
-                        PlaybackVoice::kStutterBufSize - 1);
-                    const float range = maxLen - minLen;
-                    voice.stutterLoopLen = juce::jmax (
-                        (int) minLen,
-                        (int) (maxLen - range * t * t));
-                    voice.stutterWritePos  = 0;
-                    voice.stutterReadPos   = 0;
-                    voice.stutterCaptured  = false;
-                }
-
-                if (! voice.stutterCaptured)
-                {
-                    // Capture phase: write incoming audio into the
-                    // micro-loop buffer until we've filled the window.
-                    voice.stutterBuf[0][voice.stutterWritePos] = sliceL;
-                    voice.stutterBuf[1][voice.stutterWritePos] = sliceR;
-                    if (++voice.stutterWritePos >= voice.stutterLoopLen)
-                        voice.stutterCaptured = true;
-                }
-                else
-                {
-                    // Playback phase: loop the captured buffer with a
-                    // short crossfade (last 32 samples) to kill clicks
-                    // at the loop seam.
-                    const int fadeLen = juce::jmin (32, voice.stutterLoopLen / 4);
-                    const int distToEnd = voice.stutterLoopLen - voice.stutterReadPos;
-
-                    float sL = voice.stutterBuf[0][voice.stutterReadPos];
-                    float sR = voice.stutterBuf[1][voice.stutterReadPos];
-
-                    if (fadeLen > 1 && distToEnd <= fadeLen)
-                    {
-                        // Crossfade: blend current position with the
-                        // start of the loop so the seam is inaudible.
-                        const float fade = (float) distToEnd / (float) fadeLen;
-                        const int   wrapPos = fadeLen - distToEnd;
-                        sL = sL * fade + voice.stutterBuf[0][wrapPos] * (1.0f - fade);
-                        sR = sR * fade + voice.stutterBuf[1][wrapPos] * (1.0f - fade);
-                    }
-
-                    sliceL = sL;
-                    sliceR = sR;
-                    if (++voice.stutterReadPos >= voice.stutterLoopLen)
-                    {
-                        voice.stutterReadPos = 0;
-
-                        // v0.5.0 — stutter window modes
-                        if (voice.voiceStutterWindow == 1 && voice.totalSamples > 0)
-                        {
-                            // Decaying: shrink loop by ~10% each cycle (min 64 samples)
-                            voice.stutterLoopLen = juce::jmax (64, (int)(voice.stutterLoopLen * 0.88f));
-                        }
-                        else if (voice.voiceStutterWindow == 2 && voice.totalSamples > 0)
-                        {
-                            // Growing: grow loop by ~15% each cycle (max = buffer size - 1)
-                            voice.stutterLoopLen = juce::jmin (PlaybackVoice::kStutterBufSize - 1,
-                                                               (int)(voice.stutterLoopLen * 1.18f));
-                        }
-                    }
-                }
-            }
-
-            // CHAOS: per-sample glitch roll. At low values you get
-            // occasional clicks and holds; at high values the slice
-            // disintegrates into tracker-broken static. Deliberately
-            // destructive — pair with low MIX to sprinkle rather than
-            // bury.
-            if (voice.voiceChaos > 0.0001f)
-            {
-                const float chaosAmt = voice.voiceChaos;
-
-                switch (voice.voiceChaosDistribution)
-                {
-                    default:
-                    case 0:  // Uniform — original behaviour
-                    {
-                        const float rollThresh = chaosAmt * chaosAmt * 0.25f;
-                        if (rng.nextFloat() < rollThresh)
-                        {
-                            const int action = rng.nextInt (4);
-                            if (action == 0)
-                            {
-                                sliceL = voice.chaosHeldL;
-                                sliceR = voice.chaosHeldR;
-                            }
-                            else if (action == 1)
-                            {
-                                sliceL = 0.0f;
-                                sliceR = 0.0f;
-                            }
-                            else if (action == 2)
-                            {
-                                sliceL = -sliceL;
-                                sliceR = -sliceR;
-                            }
-                            else
-                            {
-                                voice.readPos += (double) (rng.nextInt (32) - 16);
-                            }
-                        }
-                        break;
-                    }
-                    case 1:  // Gaussian — clustered centre, occasional wild spikes
-                    {
-                        // Box-Muller: generate gaussian from two uniforms
-                        const float u1 = juce::jmax (0.0001f, rng.nextFloat());
-                        const float u2 = rng.nextFloat();
-                        const float gauss = std::sqrt (-2.0f * std::log (u1)) * std::cos (juce::MathConstants<float>::twoPi * u2);
-                        const float rollThresh = chaosAmt * chaosAmt * 0.15f;
-                        if (std::abs (gauss) * rollThresh > rng.nextFloat())
-                        {
-                            // Higher gauss values = wilder action
-                            if (std::abs (gauss) > 2.0f)
-                                voice.readPos += (double) (rng.nextInt (64) - 32);
-                            else if (std::abs (gauss) > 1.0f)
-                                { sliceL = -sliceL; sliceR = -sliceR; }
-                            else
-                                { sliceL = voice.chaosHeldL; sliceR = voice.chaosHeldR; }
-                        }
-                        break;
-                    }
-                    case 2:  // Drunk Walk — Brownian motion, smooth wandering
-                    {
-                        const float step = (rng.nextFloat() - 0.5f) * chaosAmt * 0.1f;
-                        voice.chaosDrunkValue = juce::jlimit (-1.0f, 1.0f, voice.chaosDrunkValue + step);
-                        const float drunk = voice.chaosDrunkValue;
-                        // Apply as a smooth pitch/gain modulation rather than glitchy actions
-                        const float gainMod = 1.0f + drunk * chaosAmt * 0.5f;
-                        sliceL *= gainMod;
-                        sliceR *= gainMod;
-                        // Subtle read position drift
-                        voice.readPos += (double) drunk * (double) chaosAmt * 0.5;
-                        break;
-                    }
-                    case 3:  // Bipolar Snap — hard ±1 only, dramatic on/off glitching
-                    {
-                        const float rollThresh = chaosAmt * chaosAmt * 0.3f;
-                        if (rng.nextFloat() < rollThresh)
-                        {
-                            // Binary: either full mute or full polarity flip
-                            if (rng.nextBool())
-                                { sliceL = 0.0f; sliceR = 0.0f; }
-                            else
-                                { sliceL = -sliceL; sliceR = -sliceR; }
-                        }
-                        break;
-                    }
-                }
-                voice.chaosHeldL = sliceL;
-                voice.chaosHeldR = sliceR;
-            }
-
-            // Apply per-repeat decay tail. currentGain only changes on
-            // judder retrigger boundaries, so within a single sub-hit
-            // the gain is constant — which gives the discrete
-            // tape-echo-step feel rather than a smooth envelope.
-            //
-            // v0.6.0 — Decay curve shapes the overall voice envelope:
-            //   Linear (0):      default — flat gain per judder step
-            //   Exponential (1): faster initial drop, slower tail
-            //   Logarithmic (2): sustains then drops sharply at end
-            //   Gate (3):        full volume, instant cut (no fade)
-            {
-                float envGain = voice.currentGain;
-                if (voice.voiceDecayCurve != 0 && voice.totalSamples > 0)
-                {
-                    const float progress = 1.0f - (float) voice.samplesRemaining
-                                                  / (float) voice.totalSamples;
-                    switch (voice.voiceDecayCurve)
-                    {
-                        case 1:  // Exponential — fast drop, slow tail
-                        {
-                            // Reshape: gain = currentGain * (1 - progress)^2
-                            const float curve = (1.0f - progress) * (1.0f - progress);
-                            envGain = voice.currentGain * curve;
-                            break;
-                        }
-                        case 2:  // Logarithmic — sustains then drops
-                        {
-                            // Reshape: gain = currentGain * sqrt(1 - progress)
-                            const float curve = std::sqrt (juce::jmax (0.0f, 1.0f - progress));
-                            envGain = voice.currentGain * curve;
-                            break;
-                        }
-                        case 3:  // Gate — full volume, no fade
-                        {
-                            envGain = 1.0f;
-                            break;
-                        }
-                        default:
-                            break;
-                    }
-                }
-                sliceL *= envGain;
-                sliceR *= envGain;
-            }
-
-            // v0.30 — anti-click micro-fade. Ramps 0→1 over
-            // kAntiClickSamples at voice start, and 1→0 at voice end,
-            // avoiding the hard discontinuity that causes clicks at
-            // slice boundaries and on voice-steal.
-            {
-                constexpr float step = 1.0f / (float) PlaybackVoice::kAntiClickSamples;
-                if (voice.fadingIn)
-                {
-                    voice.fadeGain += step;
-                    if (voice.fadeGain >= 1.0f)
-                    {
-                        voice.fadeGain = 1.0f;
-                        voice.fadingIn = false;
-                    }
-                }
-                // Fade-out near the end of the voice's lifetime.
-                if (voice.samplesRemaining <= PlaybackVoice::kAntiClickSamples)
-                    voice.fadeGain = (float) voice.samplesRemaining * step;
-
                 sliceL *= voice.fadeGain;
                 sliceR *= voice.fadeGain;
             }
-
-            // WOW/FLUTTER: accumulate a per-sample rate deviation on
-            // top of the baked voice.rate. Phases advance in
-            // output-sample time (not source-sample time) so the
-            // wobble stays at a musical frequency regardless of how
-            // pitched or reversed the voice is.
-            // TAPE — combined wow (slow drift) + flutter (fast wobble).
-            // v0.24 — range scaled so full knob = ~55% of original max.
-            // Low values give gentle wow drift suitable for pads; higher
-            // values layer flutter on top. No hiss — that's gone.
-            double rateMod = 1.0;
-            if (voice.voiceTape > 0.0001f)
-            {
-                // v0.7.0 — squared curve so low knob values are much more
-                // subtle. At 10% knob the deviation is now ~10x gentler than
-                // before; full clockwise is unchanged.
-                const float t = voice.voiceTape * voice.voiceTape * 0.75f;
-
-                // Mode-aware wow/flutter blend
-                float wowAmount = 1.0f;       // multiplier on wow contribution
-                float flutterGate = 0.3f;     // knob threshold where flutter kicks in
-                float wowDepth = 0.03;        // wow deviation at max
-                float flutterDepth = 0.12;    // flutter deviation at max
-
-                switch (voice.voiceTapeMode)
-                {
-                    default:
-                    case 0:  // Classic — default blend
-                        break;
-                    case 1:  // Wow Only — no flutter
-                        flutterGate = 99.0f;  // flutter never kicks in
-                        wowDepth = 0.045;     // slightly wider wow range
-                        break;
-                    case 2:  // Flutter Only — no wow
-                        wowAmount = 0.0f;
-                        flutterGate = 0.0f;   // flutter from zero
-                        flutterDepth = 0.15;
-                        break;
-                    case 3:  // Extreme — both maxed with wider deviation
-                        wowDepth = 0.06;
-                        flutterGate = 0.1f;
-                        flutterDepth = 0.25;
-                        break;
-                }
-
-                // Slow drift (wow)
-                if (wowAmount > 0.0f)
-                {
-                    const double wowHz = 0.7;
-                    voice.tapeWowPhase += wowHz * juce::MathConstants<double>::twoPi / sampleRate;
-                    if (voice.tapeWowPhase > juce::MathConstants<double>::twoPi)
-                        voice.tapeWowPhase -= juce::MathConstants<double>::twoPi;
-                    rateMod += std::sin (voice.tapeWowPhase) * (double) t * wowDepth * (double) wowAmount;
-                }
-
-                // Fast wobble (flutter)
-                const float flutterAmt = juce::jmax (0.0f, (t - flutterGate) / 0.25f);
-                if (flutterAmt > 0.0001f)
-                {
-                    const double flutterHz = 7.0;
-                    voice.tapeFlutterPhase += flutterHz * juce::MathConstants<double>::twoPi / sampleRate;
-                    if (voice.tapeFlutterPhase > juce::MathConstants<double>::twoPi)
-                        voice.tapeFlutterPhase -= juce::MathConstants<double>::twoPi;
-                    rateMod += std::sin (voice.tapeFlutterPhase) * (double) flutterAmt * flutterDepth;
-                }
-            }
-
-            // VARISPEED: mode-aware tempo modulation. The slice starts at full
-            // speed and varies according to the selected curve. The knob
-            // controls the depth: low = subtle slowdown, high = full
-            // stop by the end. Negative rate (reversed) is preserved.
-            // v0.5.0 — mode-aware branching based on voiceVarispeedCurve.
-            if (voice.voiceVarispeed > 0.0001f && voice.totalSamples > 0)
-            {
-                // Progress through the slice: 0 = start, 1 = end
-                const float progress = 1.0f - (float) voice.samplesRemaining
-                                              / (float) voice.totalSamples;
-                const float vs = voice.voiceVarispeed;
-                float curve;
-
-                switch (voice.voiceVarispeedCurve)
-                {
-                    default:
-                    case 0:  // Linear — constant deceleration
-                        curve = progress;
-                        break;
-                    case 1:  // Exponential — DJ brake (fast then crawl)
-                        curve = progress * progress;
-                        break;
-                    case 2:  // Sudden — full speed then drop at end
-                        curve = progress < 0.8f ? 0.0f : (progress - 0.8f) * 5.0f;
-                        break;
-                }
-                const float speedMult = 1.0f - vs * curve;
-                rateMod *= (double) juce::jmax (0.01f, speedMult);
-            }
-
-            // Advance read position, including tape + varispeed deviation.
-            // When stretch is active, the grain engine handles its own
-            // source position internally — but we still advance readPos
-            // so feedback / judder retrig use a sensible location.
-            if (voice.voiceStretch > 0.0001f)
-            {
-                voice.readPos = voice.stretchSourcePos;
-            }
-            else
-            {
-                voice.readPos += voice.rate * rateMod;
-                if (voice.readPos >= (double) circularBufferSize)
-                    voice.readPos -= (double) circularBufferSize;
-                if (voice.readPos < 0.0)
-                    voice.readPos += (double) circularBufferSize;
-            }
-
-            voice.crushState.sampleCounter++;
-
-            // Judder: when the countdown hits zero, jump back to the
-            // slice start, apply the per-judder Slide, and refill.
-            // v0.43 — crossfade: save old readPos/rate so we can blend
-            // old tail → new start over kAntiClickSamples.
-            if (voice.juddersRemaining > 0)
-            {
-                if (--voice.judderCountdown <= 0)
-                {
-                    voice.judderOldReadPos     = voice.readPos;
-                    voice.judderOldRate        = voice.rate;
-                    voice.judderOldGain        = voice.currentGain;
-                    voice.judderXfadeRemaining = PlaybackVoice::kJudderXfadeSamples;
-
-                    voice.readPos         = voice.retrigStartPos;
-
-                    // SLIDE: mode-aware curve applied on each judder retrig.
-                    // v0.5.0 — voiceSlideCurve shapes how the slide pitch bend
-                    // evolves across judder hits.
-                    if (voice.juddersRemaining > 1)
-                    {
-                        // Progress through the judder sequence (not the audio):
-                        // 0 = first judder, 1 = last judder
-                        const int totalJudders = (int) voice.juddersRemaining;  // remaining + 1 for current
-                        const int judderIdx = totalJudders - (int) voice.juddersRemaining;
-                        const float progress = (totalJudders > 1)
-                            ? (float) judderIdx / (float) (totalJudders - 1)
-                            : 0.0f;
-
-                        float shaped;
-                        switch (voice.voiceSlideCurve)
-                        {
-                            default:
-                            case 0:  // Linear — consistent slide per judder
-                                shaped = progress;
-                                break;
-                            case 1:  // Exponential — accelerating slide
-                                shaped = progress * progress;
-                                break;
-                            case 2:  // Log — decelerating slide (front-loaded)
-                                shaped = 1.0f - (1.0f - progress) * (1.0f - progress);
-                                break;
-                            case 3:  // S-Curve — slow-fast-slow envelope
-                                shaped = progress < 0.5f
-                                       ? 2.0f * progress * progress
-                                       : 1.0f - 2.0f * (1.0f - progress) * (1.0f - progress);
-                                break;
-                        }
-                        // Interpolate between 1.0 (start) and slideFactor (end)
-                        const double slideNow = 1.0 + (voice.slideFactor - 1.0) * (double) shaped;
-                        voice.rate *= slideNow;
-                    }
-                    else
-                    {
-                        // Single judder, apply full slide
-                        voice.rate *= voice.slideFactor;
-                    }
-
-                    voice.currentGain    *= voice.decayPerJudder;
-                    voice.gateEnvelope    = 1.0f;  // v0.22 — LPG re-ping on each judder hit
-
-                    // v0.5.0 — Judder shape determines next interval
-                    switch (voice.voiceJudderShape)
-                    {
-                        default:
-                        case 0:  // Even — fixed interval
-                            voice.judderCountdown = voice.judderIntervalSamples;
-                            break;
-                        case 1:  // Accelerating — intervals shrink
-                        {
-                            const int total = voice.totalSamples;
-                            const int remaining = voice.juddersRemaining;
-                            // Progressive shortening: each interval is shorter than the last
-                            const float ratio = (remaining > 0) ? (float) remaining / (float) (remaining + 1) : 0.5f;
-                            voice.judderCountdown = juce::jmax (64, (int) (voice.judderIntervalSamples * ratio * 1.5f));
-                            break;
-                        }
-                        case 2:  // Decelerating — intervals grow (bouncing ball)
-                        {
-                            const int remaining = voice.juddersRemaining;
-                            const float ratio = (remaining > 0) ? (float) (remaining + 2) / (float) (remaining + 1) : 2.0f;
-                            voice.judderCountdown = juce::jmax (64, (int) (voice.judderIntervalSamples * ratio * 0.7f));
-                            break;
-                        }
-                        case 3:  // Random — jittered timing
-                        {
-                            const float jitter = 0.5f + rng.nextFloat();  // 0.5x to 1.5x
-                            voice.judderCountdown = juce::jmax (64, (int) (voice.judderIntervalSamples * jitter));
-                            break;
-                        }
-                    }
-                    voice.juddersRemaining--;
-                }
-            }
-
-            if (--voice.samplesRemaining <= 0)
-                voice.active = false;
         }
 
-        // 3b. STEREO — mode-dependent spatial processing.
-        //     The knob (voiceStereo) controls depth; the mode (cached
-        //     at fire time) selects the algorithm.
-        if (voiceActive && voice.voiceStereo > 0.0001f && numChannels > 1)
+        // Engine 2 lets a replaced slice finish its short fade underneath the
+        // new one, so nothing is ever cut off mid-wave.
+        float tailL = 0.0f, tailR = 0.0f;
+        const bool tailActive = engineV2 && tailVoice.active;
+        if (tailActive)
         {
-            const float s = voice.voiceStereo;
-
-            switch (voice.stereoModeCache)
-            {
-                default:
-                case kStereoRandom:    // fixed random pan per fire
-                case kStereoPingPong:  // alternating L/R per fire
-                {
-                    const float pan = voice.stereoPan * s;
-                    const float gainL = juce::jlimit (0.0f, 1.0f, 1.0f - juce::jmax (0.0f,  pan));
-                    const float gainR = juce::jlimit (0.0f, 1.0f, 1.0f - juce::jmax (0.0f, -pan));
-                    sliceL *= gainL;
-                    sliceR *= gainR;
-                    break;
-                }
-                case kStereoAutoPan:   // LFO sweep during playback
-                {
-                    const double lfoHz = 0.5 + (double) s * 1.5;
-                    voice.stereoLfoPhase += lfoHz * juce::MathConstants<double>::twoPi / sampleRate;
-                    if (voice.stereoLfoPhase > juce::MathConstants<double>::twoPi)
-                        voice.stereoLfoPhase -= juce::MathConstants<double>::twoPi;
-                    const float pan = (float) std::sin (voice.stereoLfoPhase) * s;
-                    const float gainL = juce::jlimit (0.0f, 1.0f, 1.0f - juce::jmax (0.0f,  pan));
-                    const float gainR = juce::jlimit (0.0f, 1.0f, 1.0f - juce::jmax (0.0f, -pan));
-                    sliceL *= gainL;
-                    sliceR *= gainR;
-                    break;
-                }
-                case kStereoHaas:      // micro-delay on one channel
-                {
-                    // v0.43 — rewritten to use a tiny ring buffer instead
-                    // of reading raw from the circular buffer. The old
-                    // approach jumped on judder retrigger because it read
-                    // from voice.readPos which resets abruptly. Now we
-                    // delay the already-crossfaded slice signal, which is
-                    // click-free.
-                    const int delaySamples = voice.stereoHaasSamples;
-                    if (delaySamples > 0 && delaySamples < PlaybackVoice::kHaasDelayMax)
-                    {
-                        // Write current sample into the Haas ring buffer
-                        voice.haasBuffer[0][voice.haasWritePos] = sliceL;
-                        voice.haasBuffer[1][voice.haasWritePos] = sliceR;
-                        int readIdx = voice.haasWritePos - delaySamples;
-                        if (readIdx < 0) readIdx += PlaybackVoice::kHaasDelayMax;
-                        if (voice.stereoPan > 0.0f)
-                            sliceR = voice.haasBuffer[1][readIdx];
-                        else
-                            sliceL = voice.haasBuffer[0][readIdx];
-                        voice.haasWritePos = (voice.haasWritePos + 1) % PlaybackVoice::kHaasDelayMax;
-                    }
-                    break;
-                }
-            }
-        }
-
-        // v0.5.0 — Recombine frequency split: add the untouched band
-        // back so that only one frequency region was processed by FX.
-        if (voiceActive && splitMode != 0)
-        {
-            sliceL += freqSplitDryL;
-            sliceR += freqSplitDryR;
+            renderVoice (tailVoice, tailVoice.gfx, numChannels, frozen, tailL, tailR);
+            tailL *= tailVoice.fadeGain;
+            tailR *= tailVoice.fadeGain;
         }
 
         // v0.5.0 — slice output peak ring (voice output post-FX, pre-mix).
@@ -6614,24 +7219,40 @@ void LoopSaboteurProcessor::processBlock (juce::AudioBuffer<float>& buffer,
         //
         // Feedback always uses the raw slice (not mixed), since it feeds
         // back into the circular buffer for future lookbacks.
+        const float dryInL = io[0][i];
+        const float dryInR = (numChannels > 1) ? io[1][i] : dryInL;
+        if (engineV2)
+        {
+            // The dry signal gives way exactly as much as the slices come up.
+            float gDry = 1.0f;
+            if (voiceActive) gDry -= voice.fadeGain * (1.0f - voice.mixDry);
+            if (tailActive)  gDry -= tailVoice.fadeGain * (1.0f - tailVoice.mixDry);
+            gDry = juce::jmax (0.0f, gDry);
+            io[0][i] = dryInL * gDry + sliceL * voice.mixWet + tailL * tailVoice.mixWet;
+            if (numChannels > 1)
+                io[1][i] = dryInR * gDry + sliceR * voice.mixWet + tailR * tailVoice.mixWet;
+        }
+
         if (voiceActive)
         {
-            if (anyGlobalFx)
+            if (engineV2)
+            {
+                // mixed above
+            }
+            else if (anyGlobalFx)
             {
                 // Additive: global FX will process the whole thing.
-                io[0][i] += sliceL;
+                io[0][i] += sliceL * voice.trimGain;
                 if (numChannels > 1)
-                    io[1][i] += sliceR;
+                    io[1][i] += sliceR * voice.trimGain;
             }
             else
             {
                 // v0.44 — equal-power crossfade: cos/sin curves so the
                 // midpoint sits at ~-3dB per leg instead of -6dB linear,
                 // eliminating the perceived volume dip at mid-mix.
-                const float wet = voice.voiceMix;
-                const float phase = wet * juce::MathConstants<float>::halfPi;
-                const float gDry = std::cos (phase);
-                const float gWet = std::sin (phase);
+                const float gDry = voice.mixDry;
+                const float gWet = voice.mixWet;
                 io[0][i] = io[0][i] * gDry + sliceL * gWet;
                 if (numChannels > 1)
                     io[1][i] = io[1][i] * gDry + sliceR * gWet;
@@ -6644,11 +7265,12 @@ void LoopSaboteurProcessor::processBlock (juce::AudioBuffer<float>& buffer,
             // lookback window will blend with this residue and the
             // runaway-loop character emerges.
             // v0.5.0 — mode-aware branching based on feedbackCharacter.
-            if (! frozen && voice.voiceFeedback > 0.0001f)
+            const float tailFb = tailActive ? tailVoice.voiceFeedback : 0.0f;
+            if (! frozen && (voice.voiceFeedback > 0.0001f || tailFb > 0.0001f))
             {
                 const float fb = voice.voiceFeedback;
-                float injectL = sliceL * fb;
-                float injectR = sliceR * fb;
+                float injectL = sliceL * fb + tailL * tailFb;
+                float injectR = sliceR * fb + tailR * tailFb;
 
                 switch (voice.voiceFeedbackCharacter)
                 {
@@ -6691,6 +7313,8 @@ void LoopSaboteurProcessor::processBlock (juce::AudioBuffer<float>& buffer,
                     }
                 }
 
+                if (! std::isfinite (injectL)) injectL = 0.0f;
+                if (! std::isfinite (injectR)) injectR = 0.0f;
                 cb[0][writePos] = softLimit (cb[0][writePos] + injectL);
                 if (numChannels > 1)
                     cb[1][writePos] = softLimit (cb[1][writePos] + injectR);
@@ -6701,6 +7325,70 @@ void LoopSaboteurProcessor::processBlock (juce::AudioBuffer<float>& buffer,
         //     after the voice ends. smearFeedAmount is updated at fire
         //     time so each Act's tail keeps its own character.
         // v0.5.0 — mode-aware DSP branching based on smearCharacter.
+        if (engineV2)
+        {
+            smearSend   += smoothK * (smearSendTarget - smearSend);
+            smearMixNow += smoothK * (smearMixTarget  - smearMixNow);
+
+            auto* const* sb = smearBuffer.getArrayOfWritePointers();
+            const float delayedL = sb[0][smearWritePos];
+            const float delayedR = sb[1][smearWritePos];
+            float fbL = delayedL, fbR = delayedR;
+            float fb = juce::jmin (0.85f, smearSend * 0.85f), feed = 1.0f;
+
+            if (smearModeBaked == kSmearDiffuse)
+            {
+                const float g = 0.6f;
+                fbL = -g * delayedL + smearApStateL;  smearApStateL = delayedL + g * fbL;
+                fbR = -g * delayedR + smearApStateR;  smearApStateR = delayedR + g * fbR;
+            }
+            else if (smearModeBaked == kSmearFreeze && smearSend > 0.4f)
+            {
+                // Near-endless hold: let less in as it lets less out, or it
+                // builds up without limit.
+                const float hold = juce::jmin (1.0f, (smearSend - 0.4f) / 0.6f);
+                fb   = juce::jmax (fb, 0.85f + hold * 0.145f);
+                feed = 1.0f - 0.75f * hold;
+            }
+
+            const float inL = (sliceL * voice.trimGain + tailL * tailVoice.trimGain) * feed;
+            const float inR = (sliceR * voice.trimGain + tailR * tailVoice.trimGain) * feed;
+            sb[0][smearWritePos] = softLimitAbove (inL + fbL * fb, 1.0f);
+            sb[1][smearWritePos] = softLimitAbove (inR + fbR * fb, 1.0f);
+            if (++smearWritePos >= smearBufferSize)
+                smearWritePos = 0;
+
+            const float send = smearSend * 0.7f;
+            io[0][i] += delayedL * send * smearMixNow;
+            if (numChannels > 1)
+                io[1][i] += delayedR * send * smearMixNow;
+
+            // FX on Dry: a second mix path (everything through the effects),
+            // crossfaded against the normal one so Act changes stay smooth.
+            if (anyGlobalFx || gfxState.blend > 0.0f)
+            {
+                updateGlobalFx (gfx, seqEnabled ? activeSceneForFire : -1,
+                                (seqEnabled && ! punchIn) ? wrappedStep : -1);
+
+                float env = voiceActive ? voice.fadeGain : 0.0f;
+                if (tailActive) env += tailVoice.fadeGain;
+                const float norm = 1.0f - 0.29f * juce::jmin (1.0f, env);
+                float bL = (dryInL + sliceL * voice.trimGain + tailL * tailVoice.trimGain) * norm + delayedL * send;
+                float bR = (dryInR + sliceR * voice.trimGain + tailR * tailVoice.trimGain) * norm + delayedR * send;
+                processGlobalFx (bL, bR);
+
+                auto& g = gfxState;
+                g.mix  += smoothK * (g.p.mix * g.p.globalMix - g.mix);
+                g.blend = juce::jlimit (0.0f, 1.0f, g.blend + (anyGlobalFx ? edgeStep : -edgeStep));
+                const float m = riseCurve (g.blend);
+                bL = cleanL + g.mix * (bL - cleanL);
+                bR = cleanR + g.mix * (bR - cleanR);
+                io[0][i] += m * (bL - io[0][i]);
+                if (numChannels > 1)
+                    io[1][i] += m * (bR - io[1][i]);
+            }
+        }
+        else
         {
             auto* const* sb = smearBuffer.getArrayOfWritePointers();
             const float delayedL = sb[0][smearWritePos];
@@ -6770,10 +7458,10 @@ void LoopSaboteurProcessor::processBlock (juce::AudioBuffer<float>& buffer,
         //     the effect processes the combined signal (dry + slice +
         //     smear tail) using the live knob values. Per-voice
         //     instances of the same effect were skipped above.
-        if (anyGlobalFx)
+        if (anyGlobalFx && ! engineV2)
         {
             // DRIVE (global)
-            if (gfxDrive)
+            if (gfx.drive)
             {
                 const float d = pDrive->load();
                 if (d > 0.0001f)
@@ -6788,7 +7476,7 @@ void LoopSaboteurProcessor::processBlock (juce::AudioBuffer<float>& buffer,
 
             // TONE + RES (global) — multi-mode filter using global SVF state.
             // v0.5.0 — reads the selected Act's filter mode for consistency.
-            if (gfxTone)
+            if (gfx.tone)
             {
                 const float toneVal = pTone->load();
                 const float resVal  = pRes ->load();
@@ -6892,7 +7580,7 @@ void LoopSaboteurProcessor::processBlock (juce::AudioBuffer<float>& buffer,
             }
 
             // FOLD (global)
-            if (gfxFold)
+            if (gfx.fold)
             {
                 const float fd = pFold->load();
                 if (fd > 0.0001f)
@@ -6909,7 +7597,7 @@ void LoopSaboteurProcessor::processBlock (juce::AudioBuffer<float>& buffer,
             }
 
             // RING MOD (global) — continuous oscillator using global phase.
-            if (gfxRingMod)
+            if (gfx.ringMod)
             {
                 const float rm = pRingMod->load();
                 if (rm > 0.0001f)
@@ -6917,7 +7605,7 @@ void LoopSaboteurProcessor::processBlock (juce::AudioBuffer<float>& buffer,
                     double rmFreq = 20.0 * std::pow (100.0, (double) rm);
                     // v0.42 — ring mod quantise is resolved per-Act (see
                     // gfxRingModQuant snapshot at block start).
-                    if (gfxRingModQuant)
+                    if (gfx.ringQuant)
                     {
                         const int root     = (int) std::round (pScaleRoot->load());
                         const int scaleIdx = (int) std::round (pScaleType->load());
@@ -6936,7 +7624,7 @@ void LoopSaboteurProcessor::processBlock (juce::AudioBuffer<float>& buffer,
             }
 
             // CRUSH (global)
-            if (gfxCrush)
+            if (gfx.crush)
             {
                 const float gBits = pCrunch   ->load();
                 const float gRate = pCrushRate->load();
@@ -6960,7 +7648,7 @@ void LoopSaboteurProcessor::processBlock (juce::AudioBuffer<float>& buffer,
         //     When no global FX are on, the per-voice crossfade in step 4
         //     already handled the wet/dry blend using voice.voiceMix, so
         //     we skip this to avoid double-mixing.
-        if (anyGlobalFx)
+        if (anyGlobalFx && ! engineV2)
         {
             const float gmMod = (globalMixLockSlot >= 0) ? lfoModOffset[globalMixLockSlot] : 0.0f;
             const float gm = juce::jlimit (0.0f, 1.0f, pGlobalMix->load() + gmMod);
@@ -6979,19 +7667,20 @@ void LoopSaboteurProcessor::processBlock (juce::AudioBuffer<float>& buffer,
         // over ~32 samples (~0.7ms). Fast enough to feel instant, slow
         // enough to be click-free.
         {
-            const bool shouldMute = seqEnabled && wrappedStep >= 0
-                                    && stepMute[wrappedStep].load();
-            constexpr float muteStep = 1.0f / 32.0f;
-            if (shouldMute)
-                muteGateGain = juce::jmax (0.0f, muteGateGain - muteStep);
-            else
-                muteGateGain = juce::jmin (1.0f, muteGateGain + muteStep);
+            const int  playingAct = seqEnabled ? activeSceneForFire : selectedScene.load();
+            const bool cage = playingAct >= 0
+                              && scenes[playingAct].cageSilence.load (std::memory_order_relaxed);
+            const bool shouldMute = cage || (seqEnabled && wrappedStep >= 0 && ! punchIn
+                                             && stepMute[wrappedStep].load());
+            const float muteStep = engineV2 ? edgeStep : 1.0f / 32.0f;
+            muteGateGain = juce::jlimit (0.0f, 1.0f, muteGateGain + (shouldMute ? -muteStep : muteStep));
+            const float muteGain = engineV2 ? riseCurve (muteGateGain) : muteGateGain;
 
             if (muteGateGain < 1.0f)
             {
-                io[0][i] *= muteGateGain;
+                io[0][i] *= muteGain;
                 if (numChannels > 1)
-                    io[1][i] *= muteGateGain;
+                    io[1][i] *= muteGain;
             }
         }
 
@@ -6999,9 +7688,19 @@ void LoopSaboteurProcessor::processBlock (juce::AudioBuffer<float>& buffer,
         // -1dBFS, soft-knee compression above, hard-capped at 0dBFS
         // so extreme parameter combinations (high Feedback + Shimmer
         // + Mix + Drive) can never blow speakers or downstream plugins.
-        io[0][i] = softLimit (io[0][i]);
-        if (numChannels > 1)
-            io[1][i] = softLimit (io[1][i]);
+        if (engineV2)
+        {
+            limiterHold = juce::jmax (envFollowInputLevel, limiterHold * holdDecay);
+            io[0][i] = softLimitAbove (io[0][i], limiterHold);
+            if (numChannels > 1)
+                io[1][i] = softLimitAbove (io[1][i], limiterHold);
+        }
+        else
+        {
+            io[0][i] = softLimit (io[0][i]);
+            if (numChannels > 1)
+                io[1][i] = softLimit (io[1][i]);
+        }
 
         // v0.40 — ENGINE: post-mix Output Stage. Sits after softLimit so
         // the colour processor sees an already-bounded signal, and before
@@ -7014,9 +7713,17 @@ void LoopSaboteurProcessor::processBlock (juce::AudioBuffer<float>& buffer,
         // Act switches (and sequencer step boundaries that switch Acts)
         // pop-free at the master bus.
         {
-            const int sceneForEngine = (activeSceneForFire >= 0)
-                ? activeSceneForFire
-                : selectedScene.load();
+            int sceneForEngine = (activeSceneForFire >= 0) ? activeSceneForFire
+                                                           : selectedScene.load();
+            if (engineV2)
+            {
+                // Empty steps keep the colour of the last Act that played,
+                // rather than borrowing it from the open tab.
+                if (! (seqEnabled && isPlaying))   lastEngineAct = -1;
+                else if (activeSceneForFire >= 0)  lastEngineAct = activeSceneForFire;
+                if (lastEngineAct >= 0 && activeSceneForFire < 0)
+                    sceneForEngine = lastEngineAct;
+            }
             if (sceneForEngine >= 0 && sceneForEngine < kNumScenes)
             {
                 outputStage.setTarget (scenes[sceneForEngine].engineStage.load(),
@@ -7031,18 +7738,23 @@ void LoopSaboteurProcessor::processBlock (juce::AudioBuffer<float>& buffer,
             if (numChannels > 1) io[1][i] = R;
         }
 
-        // v0.6.0 — NaN/inf safety net. If any DSP path produces garbage
-        // (division by near-zero, unclamped sqrt, feedback runaway, etc.)
-        // replace the sample with silence rather than sending poison
-        // downstream where it could crash the DAW or blow speakers.
+        // Safety net. If anything produced a non-finite sample, clear every
+        // filter and tail as well: replacing the sample alone leaves the bad
+        // value circulating and the plugin silent until it is reloaded.
+        if (! std::isfinite (io[0][i]) || (numChannels > 1 && ! std::isfinite (io[1][i])))
         {
-            float& sL = io[0][i];
-            if (! std::isfinite (sL)) sL = 0.0f;
+            io[0][i] = cleanL;
+            if (numChannels > 1) io[1][i] = cleanR;
+            resetDspState();
+            nonFiniteResets.fetch_add (1);
+        }
+
+        if (bypassGain < 1.0f)
+        {
+            const float g = riseCurve (bypassGain);
+            io[0][i] = cleanL + g * (io[0][i] - cleanL);
             if (numChannels > 1)
-            {
-                float& sR = io[1][i];
-                if (! std::isfinite (sR)) sR = 0.0f;
-            }
+                io[1][i] = cleanR + g * (io[1][i] - cleanR);
         }
 
         // 5. Advance the circular write head. Skipped on freeze so the
@@ -7054,18 +7766,10 @@ void LoopSaboteurProcessor::processBlock (juce::AudioBuffer<float>& buffer,
         }
     }
 
-    // v0.7.0 — Cage 4'33" easter egg: if any active scene has the
-    // cageSilence flag set, zero the entire output buffer so the user
-    // hears absolute silence — a faithful reproduction of the piece.
-    for (int si = 0; si < kNumScenes; ++si)
-    {
-        if (scenes[si].cageSilence.load (std::memory_order_relaxed))
-        {
-            for (int ch = 0; ch < numChannels; ++ch)
-                juce::FloatVectorOperations::clear (io[ch], numSamples);
-            break;
-        }
-    }
+    // MIDI that arrived after the last sample position we visited.
+    for (; midiIt != midiEnd; ++midiIt)
+        if ((*midiIt).numBytes <= 3)
+            handleMidi ((*midiIt).getMessage());
 
     // v0.12 — DJ lookahead output delay. Anything we just rendered is
     // pushed through a ring buffer and delayed by lookaheadSamples
@@ -7076,7 +7780,14 @@ void LoopSaboteurProcessor::processBlock (juce::AudioBuffer<float>& buffer,
     // lookahead window — the editor uses that gap to paint the
     // incoming peaks to the right of the playhead.
     {
-        const int lh = lookaheadSamples.load();
+        const int lh = juce::jmin (lookaheadSamples.load(), juce::jmax (0, lookaheadBufferSize - 1));
+        if (lh != lookaheadActive)
+        {
+            // The setting changed: only this thread ever touches the buffer.
+            lookaheadBuffer.clear();
+            lookaheadWritePos = 0;
+            lookaheadActive   = lh;
+        }
         if (lh > 0 && lookaheadBufferSize > 0)
         {
             auto* lb0 = lookaheadBuffer.getWritePointer (0);
@@ -7183,6 +7894,7 @@ void LoopSaboteurProcessor::getStateInformation (juce::MemoryBlock& destData)
     // persist scenes and steps alongside the regular automatable
     // parameters without shoving them into the APVTS itself.
     juce::XmlElement root ("LoopSaboteurState");
+    root.setAttribute ("engineVer", engineVersion.load());
 
     if (auto apvtsXml = apvts.copyState().createXml())
         root.addChildElement (apvtsXml.release());
@@ -7258,6 +7970,8 @@ void LoopSaboteurProcessor::getStateInformation (juce::MemoryBlock& destData)
         s->setAttribute ("judderShape",    scenes[i].judderShape.load());
         s->setAttribute ("lookbackBehaviour", scenes[i].lookbackBehaviour.load());
         s->setAttribute ("decayCurve",    scenes[i].decayCurve.load());
+        s->setAttribute ("trimDb",        (double) scenes[i].trimDb.load());
+        s->setAttribute ("cage",          scenes[i].cageSilence.load() ? 1 : 0);
 
         // v0.42 — per-Act stereo mode / FX-on-Dry / ring mod quantise.
         s->setAttribute ("stereoMode",     scenes[i].stereoMode    .load());
@@ -7388,6 +8102,26 @@ void LoopSaboteurProcessor::setStateInformation (const void* data, int sizeInByt
         std::atomic<bool>& flag;
         ~RestoreGuard() { flag.store (false); }
     } guard { suppressAutoMirror };
+
+    // Sessions from before 1.0 have no engineVer and keep their old sound.
+    engineVersion.store (juce::jlimit (kEngineClassic, kEngineNew,
+                                       root->getIntAttribute ("engineVer", kEngineClassic)));
+
+    // Act, Sequencer On and Bypass are restored below from our own elements,
+    // which older sessions have too. Whatever the parameter tree says about
+    // them must not get in first, and afterwards the host has to agree.
+    hostParamWriter.store (std::this_thread::get_id());
+    struct HostParamGuard
+    {
+        LoopSaboteurProcessor& p;
+        ~HostParamGuard()
+        {
+            p.actParamToHost.store (-1);
+            p.actSyncPending.store (false);
+            p.syncHostParamsFromState();
+            p.hostParamWriter.store (std::thread::id());
+        }
+    } hostGuard { *this };
 
     // Back-compat: older sessions saved just the APVTS XML as the
     // outer element. Detect that and load it directly.
@@ -7522,6 +8256,8 @@ void LoopSaboteurProcessor::setStateInformation (const void* data, int sizeInByt
                                                        s->getIntAttribute ("lookbackBehaviour", scenes[i].lookbackBehaviour.load())));
             scenes[i].decayCurve.store (juce::jlimit (0, (int) loopsab::kNumDecayCurves - 1,
                                                        s->getIntAttribute ("decayCurve", scenes[i].decayCurve.load())));
+            scenes[i].trimDb.store (juce::jlimit (-24.0f, 24.0f, (float) s->getDoubleAttribute ("trimDb", 0.0)));
+            scenes[i].cageSilence.store (s->getIntAttribute ("cage", 0) != 0);
 
             // v0.42 — per-Act stereo / FX-on-Dry / ring mod quantise.
             // Defaults fall through to the current slot value, which was
@@ -7848,6 +8584,9 @@ LoopSaboteurProcessor::serializeAct (int sceneIdx) const
     out->setAttribute ("judderShape",    s.judderShape.load());
     out->setAttribute ("lookbackBehaviour", s.lookbackBehaviour.load());
     out->setAttribute ("decayCurve",    s.decayCurve.load());
+    out->setAttribute ("engineVer",     engineVersion.load());
+    out->setAttribute ("trimDb",        (double) s.trimDb.load());
+    out->setAttribute ("cage",          s.cageSilence.load() ? 1 : 0);
 
     // v0.42 — per-Act stereo mode + FX-on-Dry + ring mod quantise.
     out->setAttribute ("stereoMode",     s.stereoMode    .load());
@@ -7979,6 +8718,12 @@ bool LoopSaboteurProcessor::loadActFromXml (const juce::XmlElement& el, int targ
                                        el.getIntAttribute ("lookbackBehaviour", s.lookbackBehaviour.load())));
     s.decayCurve.store (juce::jlimit (0, (int) loopsab::kNumDecayCurves - 1,
                                        el.getIntAttribute ("decayCurve", s.decayCurve.load())));
+    s.trimDb.store (juce::jlimit (-24.0f, 24.0f, (float) el.getDoubleAttribute ("trimDb", 0.0)));
+    s.cageSilence.store (el.getIntAttribute ("cage", 0) != 0);
+
+    // Files from before 1.0 were made with the original Shimmer.
+    if (! el.hasAttribute ("engineVer") && s.shimmerOctave.load() == kShimmerUp1)
+        s.shimmerOctave.store (kShimmerSparkle);
 
     // v0.42 — per-Act stereo mode / FX-on-Dry flags / ring mod quantise.
     // Defaults preserve the target slot's current values so v2 (and v1)
