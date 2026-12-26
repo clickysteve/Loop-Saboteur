@@ -7410,6 +7410,11 @@ void LoopSaboteurProcessor::setStateInformation (const void* data, int sizeInByt
     // per-Act attrs and the globals should be treated as obsolete.
     bool scenesCarryPerActFx = false;
 
+    // Same idea for the ENGINE bundle: v0.41+ saves carry it on every
+    // <Scene>. The legacy <Engine> element only describes Act A, so it must
+    // never be broadcast over per-Act values that were already loaded.
+    bool scenesCarryEngine = false;
+
     // Scenes.
     if (auto* scenesEl = root->getChildByName ("Scenes"))
     {
@@ -7418,6 +7423,8 @@ void LoopSaboteurProcessor::setStateInformation (const void* data, int sizeInByt
         {
             const int i = s->getIntAttribute ("i", -1);
             if (i < 0 || i >= kNumScenes) continue;
+            if (s->hasAttribute ("engineStage"))
+                scenesCarryEngine = true;
             scenes[i].lookbackIdx  .store (juce::jlimit (0, 9,  s->getIntAttribute ("lookback",  3)));
             scenes[i].rateIdx      .store (juce::jlimit (0, 5,  s->getIntAttribute ("rate",      3)));
             scenes[i].judderCount  .store (juce::jlimit (1, kMaxJudder, s->getIntAttribute ("judder", 1)));
@@ -7442,7 +7449,7 @@ void LoopSaboteurProcessor::setStateInformation (const void* data, int sizeInByt
             scenes[i].shimmer      .store (juce::jlimit (0.0f, 1.0f, (float) s->getDoubleAttribute ("shimmer",  0.0)));
             scenes[i].res          .store (juce::jlimit (0.0f, 1.0f, (float) s->getDoubleAttribute ("res",      0.0)));
             scenes[i].fold         .store (juce::jlimit (0.0f, 1.0f, (float) s->getDoubleAttribute ("fold",     0.0)));
-            scenes[i].gate         .store (juce::jlimit (0.0f, 1.0f, (float) s->getDoubleAttribute ("gate",     0.0)));
+            scenes[i].gate         .store (juce::jlimit (-1.0f, 1.0f, (float) s->getDoubleAttribute ("gate",     0.0)));
             scenes[i].smear        .store (juce::jlimit (0.0f, 1.0f, (float) s->getDoubleAttribute ("smear",    0.0)));
             scenes[i].stutter      .store (juce::jlimit (0.0f, 1.0f, (float) s->getDoubleAttribute ("stutter",  0.0)));
             scenes[i].chaos        .store (juce::jlimit (0.0f, 1.0f, (float) s->getDoubleAttribute ("chaos",    0.0)));
@@ -7709,11 +7716,12 @@ void LoopSaboteurProcessor::setStateInformation (const void* data, int sizeInByt
         // v0.5.0 — presetRecallEngine removed; presets always include
         // Engine+Character settings now.
 
-        // v0.41 — broadcast the legacy single-engine bundle to every Act so
-        // older (pre-v0.41) sessions reload identically. Per-Act values
-        // written by v0.41+ saves overwrite these below when the Scene
-        // blocks are read, so this is effectively a migration fallback.
+        // Broadcast the legacy single-engine bundle to every Act, but only
+        // for pre-v0.41 sessions whose <Scene> blocks have no engine of
+        // their own. Doing it unconditionally gave every Act the engine of
+        // Act A on reload.
         interpMode.store (wantedInterp);
+        if (! scenesCarryEngine)
         for (auto& sc : scenes)
         {
             sc.interpMode    .store (wantedInterp);
@@ -7909,7 +7917,7 @@ bool LoopSaboteurProcessor::loadActFromXml (const juce::XmlElement& el, int targ
     s.shimmer      .store (juce::jlimit (0.0f, 1.0f, (float) el.getDoubleAttribute ("shimmer",  0.0)));
     s.res          .store (juce::jlimit (0.0f, 1.0f, (float) el.getDoubleAttribute ("res",      0.0)));
     s.fold         .store (juce::jlimit (0.0f, 1.0f, (float) el.getDoubleAttribute ("fold",     0.0)));
-    s.gate         .store (juce::jlimit (0.0f, 1.0f, (float) el.getDoubleAttribute ("gate",     0.0)));
+    s.gate         .store (juce::jlimit (-1.0f, 1.0f, (float) el.getDoubleAttribute ("gate",     0.0)));
     s.smear        .store (juce::jlimit (0.0f, 1.0f, (float) el.getDoubleAttribute ("smear",    0.0)));
     s.stutter      .store (juce::jlimit (0.0f, 1.0f, (float) el.getDoubleAttribute ("stutter",  0.0)));
     s.chaos        .store (juce::jlimit (0.0f, 1.0f, (float) el.getDoubleAttribute ("chaos",    0.0)));

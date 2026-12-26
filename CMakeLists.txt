@@ -51,7 +51,7 @@ target_compile_features(LoopSaboteur PRIVATE cxx_std_17)
 
 # ---------- Demo build flag ----------
 # Pass -DLOOPSAB_DEMO=ON to produce a demo build that mutes output
-# for 3 seconds every 45 seconds.
+# for the last 5 seconds of every 35.
 option(LOOPSAB_DEMO "Build demo version with periodic silence" OFF)
 if(LOOPSAB_DEMO)
     target_compile_definitions(LoopSaboteur PRIVATE LOOPSAB_DEMO=1)
@@ -86,8 +86,9 @@ target_link_libraries(LoopSaboteur
 include(FetchContent)
 FetchContent_Declare(clap-juce-extensions
     GIT_REPOSITORY https://github.com/free-audio/clap-juce-extensions.git
-    GIT_TAG        main
-    GIT_SHALLOW    TRUE
+    # Pinned: an unpinned branch means a rebuild can silently pick up an
+    # untested wrapper. Bump deliberately and re-run the tests.
+    GIT_TAG        b37119e4ddf7da3cc386370ae51831c6b37c0333
 )
 FetchContent_MakeAvailable(clap-juce-extensions)
 
